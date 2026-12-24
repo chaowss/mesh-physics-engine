@@ -1,0 +1,159 @@
+#version 460
+#extension GL_GOOGLE_include_directive : require
+#include "common.glsl"
+#extension GL_EXT_ray_query : require
+layout(set = 0, binding = 0) uniform accelerationStructureEXT scene[2];  // 0: the bodies, 1: all that the picture shows
+// Stage 1. One ray per surface sample, started inside the body near its medial axis and shot outwards through
+// the sample. Back faces are culled, so the body's own skin is invisible to its rays and the first thing they
+// meet is the outside of something else. (hit - sample) along the contact normal is the signed gap.
+layout(local_size_x = JOB_RAYS) in;
+shared uint sMask[2];
+shared uint sBase;
+
+// A sleeper has no mass in the solver, so whatever hits it stops as if it were a rock. That must not happen: it is
+// called here and wakes up before the solver runs (wake.comp). n: how many bodies in a row wake up, itself included.
+void call(uint i, uint n) { atomicMax(G.sb.d[i].mask, n); }
+
+// Thin parts have short rays. What rushes towards them at several metres per second would be past their skin between
+// two ticks, so it announces its speed, and their rays reach out that much further.
+void announce(uint i, float v) {
+    if (v > 0.5) atomicMax(G.sb.d[i].rush, (G.tick & 0xFFFFFu) << 12 | min(uint(v * 100.0), 4095u));
+}
+
+void main() {
+    uint ji = gl_WorkGroupID.y * DISPATCH_W + gl_WorkGroupID.x, i = gl_LocalInvocationID.x;
+    if (i < 2) sMask[i] = 0;
+    barrier();
+    HitG H;
+    bool ok = false;
+    if (ji < G.cnt.d.jobs) {
+        JobG J = G.job.d[ji];
+        if (i < J.count) {
+            SampleG s = G.samples.d[J.sampleFirst + i];
+            PoseG p = G.pose.d[J.body];
+            vec3 n = rot(p.q, octUnpack(s.n)), rs = rot(p.q, s.s), o = p.x + rs - n * s.d;
+            vec3 mv = (velV(J.body) + cross(velW(J.body), rs)) * G.dt;
+            float rush = float(G.sb.d[J.body].rush & 4095u) * 0.01;
+            vec3 e = n * (s.d + G.margin + rush * G.dt);
+            if (dot(mv, n) > 0.0) e += mv;  // reach to where the sample will be after this tick
+            float tmax = length(e);
+            vec3 dir = e / tmax;
+            rayQueryEXT rq;
+            rayQueryInitializeEXT(
+                rq, scene[0], gl_RayFlagsOpaqueEXT | gl_RayFlagsCullBackFacingTrianglesEXT, 0xFF, o, 0.0, dir, tmax);
+            while (rayQueryProceedEXT(rq)) {}
+            if (rayQueryGetIntersectionTypeEXT(rq, true) != gl_RayQueryCommittedIntersectionNoneEXT) {
+                uint other = uint(rayQueryGetIntersectionInstanceCustomIndexEXT(rq, true));
+                BodyG B = G.body.d[other];
+                BodyG A = G.body.d[J.body];
+                bool restA = G.sb.d[J.body].invM == 0.0, restB = G.sb.d[other].invM == 0.0,
+                     idle = restA && restB;  // two sleepers, or a sleeper on the floor
+                if (other != J.body && !idle &&
+                    !(A.group != 0 && (A.group >> 5) == (B.group >> 5) && ((A.ignore >> (B.group & 31u)) & 1u) != 0)) {
+                    vec3 nb = rot(G.pose.d[other].q,
+                             octUnpack(G.triNormal.d[G.shape.d[B.shape].triFirst +
+                                                     uint(rayQueryGetIntersectionPrimitiveIndexEXT(rq, true))])),
+                         hit = o + dir * rayQueryGetIntersectionTEXT(rq, true), gap = p.x + rs - hit;
+                    float al = max(0.0, -dot(nb, n)), c = -dot(nb, dir);
+                    if (c < 0.0) {  // seen from behind
+                        c = -c;
+                        if ((B.flags & F_SOLID) != 0) {
+                            rs = o - nb * s.d - p.x;
+                            gap = -nb * (dot(hit - o, nb) + s.d);
+                            n = -nb;
+                            al = 0.0;
+                        }  // the middle of the body is already inside: measure from its far side
+                        else {
+                            nb = -nb;
+                            al = max(0.0, -dot(nb, n));
+                        }
+                    }
+                    float near = dot(gap, nb), v = restA ? 0.0 : -dot(mv, nb) / G.dt;
+                    if (!restB)
+                        v += dot(velV(other) + cross(velW(other), hit - G.pose.d[other].x),
+                            nb);  // how fast the two come closer
+                    if (near < 0.0 || near < G.margin + 3.0 * v * G.dt) {
+                        announce(other, v);
+                        announce(J.body, v);
+                    }
+                    if (c > G.minCos && (rush == 0.0 || near < G.margin + max(v, 0.0) * G.dt)) {
+                        H.rs = rs;
+                        H.other = other;
+                        H.nB = octPack(nb);
+                        H.nA = octPack(n);
+                        H.gapXY = packHalf2x16(gap.xy);
+                        H.gapZs = (packHalf2x16(vec2(gap.z, 0)) & 0xFFFFu) | ((J.pad0 + i) & 1023u) << 16 |
+                                  uint(s.flatness * al * al * 63.0 + 0.5) << 26;
+                        ok = true;
+                        const float slow = 0.08;
+                        if (restB && B.invM > 0.0) {
+                            uint h = hops(J.body);
+                            if (h > 0 || v > slow) call(other, max(h, v > 1.0 ? 3u : 1u));
+                        }
+                        if (restA) {
+                            uint h = hops(other);
+                            if (h > 0 || v > slow) call(J.body, max(h, v > 1.0 ? 3u : 1u));
+                        }
+                    }
+                }
+            }
+            if (((J.pad0 + i) & 7u) == 0 && dot(mv, n) > 0.0 &&
+                dot(mv, mv) > G.dt * G.dt) {  // faster than 1 m/s: look three ticks ahead for what is in the way
+                float l = length(mv);
+                rayQueryEXT rl;
+                rayQueryInitializeEXT(rl, scene[0], gl_RayFlagsOpaqueEXT, 0xFFu & ~MASK_STATIC, p.x + rs, 0.0, mv / l,
+                    3.0 * l + G.margin);
+                while (rayQueryProceedEXT(rl)) {}
+                if (rayQueryGetIntersectionTypeEXT(rl, true) != gl_RayQueryCommittedIntersectionNoneEXT) {
+                    uint o2 = uint(rayQueryGetIntersectionInstanceCustomIndexEXT(rl, true));
+                    if (o2 != J.body) {
+                        if (G.sb.d[o2].invM == 0.0) call(o2, 3u);
+                        announce(o2, (l - dot(velV(o2), mv / l) * G.dt) / G.dt);
+                    }
+                }
+            }
+        }
+    }
+    if (i == 0 && ji < G.cnt.d.jobs && G.job.d[ji].pad0 == 0 && G.sb.d[G.job.d[ji].body].invM > 0.0) {
+        // Once per body, look straight up from its middle: seeing the back of closed scenery means it was knocked into
+        // the ground, too deep for the other rays. It is then lifted out by its middle.
+        PoseG p = G.pose.d[G.job.d[ji].body];
+        rayQueryEXT rq;
+        rayQueryInitializeEXT(rq, scene[0], gl_RayFlagsOpaqueEXT, 0xFF, p.x, 0.0, vec3(0, 1, 0), 3.0);
+        while (rayQueryProceedEXT(rq)) {}
+        if (rayQueryGetIntersectionTypeEXT(rq, true) != gl_RayQueryCommittedIntersectionNoneEXT) {
+            uint other = uint(rayQueryGetIntersectionInstanceCustomIndexEXT(rq, true));
+            BodyG B = G.body.d[other];
+            vec3 nb = rot(
+                G.pose.d[other].q, octUnpack(G.triNormal.d[G.shape.d[B.shape].triFirst +
+                                                           uint(rayQueryGetIntersectionPrimitiveIndexEXT(rq, true))]));
+            if ((B.flags & (F_STATIC | F_SOLID)) == (F_STATIC | F_SOLID) && nb.y > 0.2) {
+                vec3 gap = nb * (-nb.y * rayQueryGetIntersectionTEXT(rq, true));
+                H.rs = vec3(0);
+                H.other = other;
+                H.nB = octPack(nb);
+                H.nA = octPack(-nb);
+                H.gapXY = packHalf2x16(gap.xy);
+                H.gapZs = packHalf2x16(vec2(gap.z, 0)) & 0xFFFFu;
+                ok = true;
+            }
+        }
+    }
+    if (ok) atomicOr(sMask[i >> 5], 1u << (i & 31));
+    barrier();
+    if (i == 0 && ji < G.cnt.d.jobs) {
+        uint c = bitCount(sMask[0]) + bitCount(sMask[1]);
+        sBase = c > 0 ? atomicAdd(G.cnt.d.hits, c) : 0;
+        if (sBase + c > G.maxHits) {
+            atomicAdd(G.cnt.d.dropped, c);
+            c = 0;
+            sBase = G.maxHits;
+        }
+        G.jobHits.d[ji] = uvec2(sBase, c);
+    }
+    barrier();
+    if (ok) {
+        uint below = bitCount(sMask[i >> 5] & ((1u << (i & 31)) - 1u)) + (i >= 32 ? bitCount(sMask[0]) : 0);
+        if (sBase + below < G.maxHits) G.hit.d[sBase + below] = H;
+    }
+}

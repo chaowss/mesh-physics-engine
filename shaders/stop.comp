@@ -1,0 +1,58 @@
+#version 460
+#extension GL_GOOGLE_include_directive : require
+#include "common.glsl"
+#extension GL_EXT_ray_query : require
+layout(set = 0, binding = 0) uniform accelerationStructureEXT scene[2];  // 0: the bodies, 1: all that the picture shows
+// End of a tick: nothing may jump through scenery. p0 = 0: for each fast body, follow the inner ends of its rays along
+// this tick's motion and note how far they got behind the first face they crossed. p0 = 1: move the body back out by
+// that much, along the wall's normal. It keeps its motion along the wall and its turn; going back in time instead would
+// make it stick, and tear the parts of a robot off their joints. The notes are kept in the body's colour counters,
+// which the solver no longer needs: the first one says if the body was fast (move.comp), the next six hold the way out,
+// by sign and axis.
+layout(local_size_x = JOB_RAYS) in;
+
+void main() {
+    if (pc.p0 == 0) {
+        uint ji = gl_WorkGroupID.y * DISPATCH_W + gl_WorkGroupID.x, i = gl_LocalInvocationID.x;
+        if (ji >= G.cnt.d.jobs) return;
+        JobG J = G.job.d[ji];
+        uint b = J.body, note = b * (COLORS / 2);
+        if (i >= J.count || G.nCol.d[note] == 0) return;
+        SampleG s = G.samples.d[J.sampleFirst + i];
+        PoseG p = G.pose.d[b];
+        vec3 l = s.s - octUnpack(s.n) * s.d, dx = G.sb.d[b].dx, dth = G.sb.d[b].dth;
+        vec3 o = p.x - dx + rot(qintegrate(p.q, -dth), l), d = p.x + rot(p.q, l) - o;
+        float len = length(d);
+        if (len < 1e-5) return;
+        rayQueryEXT rq;
+        rayQueryInitializeEXT(rq, scene[0], gl_RayFlagsOpaqueEXT, MASK_STATIC, o, 0.0, d / len, len);
+        while (rayQueryProceedEXT(rq)) {}
+        if (rayQueryGetIntersectionTypeEXT(rq, true) == gl_RayQueryCommittedIntersectionNoneEXT) return;
+        uint w = uint(rayQueryGetIntersectionInstanceCustomIndexEXT(rq, true));
+        BodyG A = G.body.d[b], B = G.body.d[w];
+        if (A.group != 0 && (A.group >> 5) == (B.group >> 5) && ((A.ignore >> (B.group & 31u)) & 1u) != 0) return;
+        vec3 nw = rot(G.pose.d[w].q,
+            octUnpack(
+                G.triNormal.d[G.shape.d[B.shape].triFirst + uint(rayQueryGetIntersectionPrimitiveIndexEXT(rq, true))]));
+        float f = rayQueryGetIntersectionTEXT(rq, true) / len, dn = dot(nw, d);
+        if (dn > 0.0) {
+            if ((B.flags & F_SOLID) != 0) return;
+            nw = -nw;
+            dn = -dn;
+        }  // the way out of solid scenery is never blocked
+        // A sample on the far side of a thin part starts just above the skin that lies on the wall. It only counts if
+        // it came from afar and went deep.
+        float deep = dn * (f - 1.0);
+        if (dot(rot(p.q, octUnpack(s.n)), nw) > -0.3 && (-dn * f < s.d || deep < s.d)) return;
+        vec3 c = nw * (deep + 0.001);
+        for (uint k = 0; k < 3; k++) atomicMax(G.nCol.d[note + (c[k] > 0.0 ? 1 : 4) + k], uint(abs(c[k]) * 1e6));
+    } else {
+        uint b = gl_GlobalInvocationID.x;
+        if (b >= G.bodies || G.sb.d[b].invM == 0.0) return;
+        uint a = b * (COLORS / 2);
+        if (G.nCol.d[a] == 0) return;
+        G.pose.d[b].x += (vec3(G.nCol.d[a + 1], G.nCol.d[a + 2], G.nCol.d[a + 3]) -
+                             vec3(G.nCol.d[a + 4], G.nCol.d[a + 5], G.nCol.d[a + 6])) *
+                         1e-6;
+    }
+}

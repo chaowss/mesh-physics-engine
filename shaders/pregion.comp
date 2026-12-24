@@ -1,0 +1,47 @@
+#version 460
+#extension GL_GOOGLE_include_directive : require
+#include "common.glsl"
+#include "pcommon.glsl"
+// Jelly as overlapping rigid regions, one around every node. p0 = 0: find each region's best rotation and centre.
+// p0 = 1: pull every node to where the regions it belongs to want it.
+layout(local_size_x = 64) in;
+
+void main() {
+    uint r = gl_GlobalInvocationID.x;
+    if (r >= S.regs) return;
+    uint b = S.regStart.d[r], e = S.regStart.d[r + 1];
+    float k = 1.0 / float(e - b);
+    if (pc.p0 == 0) {
+        vec3 c = vec3(0), c0 = S.reg.d[r].c0;
+        for (uint j = b; j < e; j++) c += S.part.d[S.regPart.d[S.regAdj.d[j]]].p;
+        c *= k;
+        vec3 A0 = vec3(0), A1 = vec3(0), A2 = vec3(0);
+        for (uint j = b; j < e; j++) {
+            uint i = S.regPart.d[S.regAdj.d[j]];
+            vec3 d = S.part.d[i].p - c, q = S.rest.d[i] - c0;
+            A0 += d * q.x;
+            A1 += d * q.y;
+            A2 += d * q.z;
+        }
+        vec4 q = S.reg.d[r].q;
+        for (uint n = 0; n < 4; n++) {
+            mat3 R = qmat(q);
+            vec3 w = (cross(R[0], A0) + cross(R[1], A1) + cross(R[2], A2)) /
+                     (abs(dot(R[0], A0) + dot(R[1], A1) + dot(R[2], A2)) + 1e-12);
+            if (dot(w, w) < 1e-10) break;
+            q = qintegrate(q, w);
+        }
+        S.reg.d[r].q = q;
+        S.reg.d[r].c = c;
+    } else {
+        uint i = S.regPart.d[r];
+        if (S.part.d[i].invM == 0.0) return;
+        vec3 g = vec3(0), x = S.rest.d[i];
+        for (uint j = b; j < e; j++) {
+            PRegG R = S.reg.d[S.regAdj.d[j]];
+            g += rot(R.q, x - R.c0) + R.c;
+        }
+        vec3 p = S.part.d[i].p;
+        S.part.d[i].p = p + (g * k - p) * S.mat.d[S.part.d[i].mat].stiff;
+    }
+}

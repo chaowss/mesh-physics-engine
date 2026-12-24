@@ -1,0 +1,129 @@
+#version 460
+#extension GL_GOOGLE_include_directive : require
+#include "common.glsl"
+// Per body: write its ray tracing instance, reset solver state, and queue ray jobs for awake bodies.
+layout(local_size_x = 64) in;
+
+void main() {
+    uint i = gl_GlobalInvocationID.x;
+    if (i >= G.bodies) return;
+    BodyG b = G.body.d[i];
+    if ((b.flags & F_PIECE) != 0 &&
+        (G.body.d[b.parent].flags & F_BROKEN) !=
+            0) {  // the parent broke: this piece starts where it sat, near the blow it is swept along
+        PoseG q = G.pose.d[b.parent], p;
+        BreakG k = G.brk.d[i], hit = G.brk.d[b.parent];
+        vec3 r = rot(q.q, k.a.xyz), w = velW(b.parent), v = velV(b.parent) + cross(w, r), rel = hit.b.xyz - v;
+        p.x = q.x + r;
+        p.q = normalize(qmul(q.q, k.b));
+        p.still = 0.0;
+        G.pose.d[i] = p;
+        vec3 d = p.x - hit.a.xyz;
+        float f = exp(-dot(d, d) / (hit.a.w * hit.a.w));
+        uint sd = hash(i * 17u + 3u);
+        v += rel * (0.8 * f) + d * (0.2 * f * length(rel) / max(length(d), 1e-6));
+        w += (vec3(rnd(sd), rnd(sd), rnd(sd)) - 0.5) * (f * min(length(rel) / hit.a.w, 40.0));
+        G.sb.d[i].v = ivec3(round(v * float(VEL_SCALE)));
+        G.sb.d[i].w = ivec3(round(w * float(VEL_SCALE)));
+        b.flags = (b.flags & ~F_PIECE) | F_ACTIVE;
+        G.body.d[i].flags = b.flags;
+    }
+    if ((b.flags & (F_BROKEN | F_ACTIVE)) == (F_BROKEN | F_ACTIVE)) {
+        b.flags &= ~F_ACTIVE;
+        G.body.d[i].flags = b.flags;
+        G.sb.d[i].invM = 0.0;
+    }
+    InstanceG I;
+    I.r0 = vec4(1, 0, 0, 0);
+    I.r1 = vec4(0, 1, 0, 0);
+    I.r2 = vec4(0, 0, 1, 0);
+    I.customMask = i;
+    I.sbtFlags = 0;
+    I.blas = uvec2(0);
+    if ((b.flags & F_ACTIVE) == 0) {  // left out of the structure; Mesa's software driver loses other instances then,
+                                      // so there it is parked far below
+        if (pc.p1 == 1) {
+            I.blas = G.shape.d[b.shape].blas;
+            I.customMask |= 0xFFu << 24;
+            I.r1.w = -2e4 - 100.0 * float(i);
+        }
+        G.inst.d[i] = I;
+        return;
+    }
+    ShapeG s = G.shape.d[b.shape];
+    PoseG p = G.pose.d[i];
+    if (G.wakeAll != 0) G.pose.d[i].still = p.still = 0.0;
+    mat3 R = qmat(p.q);
+    I.r0 = vec4(R[0].x, R[1].x, R[2].x, p.x.x);
+    I.r1 = vec4(R[0].y, R[1].y, R[2].y, p.x.y);
+    I.r2 = vec4(R[0].z, R[1].z, R[2].z, p.x.z);
+    bool stc = (b.flags & F_STATIC) != 0;
+    bool asleep = !stc && p.still >= G.sleepTime;
+    I.customMask = i | ((b.flags & F_GLASS) != 0 ? 2u : 0xFFu & ~(MASK_STATIC | MASK_ASLEEP)) << 24 |
+                   (stc         ? MASK_STATIC
+                       : asleep ? MASK_ASLEEP
+                                : 0u)
+                       << 24;  // sun rays pass through glass
+    // static meshes are hit from both sides, so any triangle soup works as scenery
+    I.sbtFlags = (stc ? 1u : 0u) << 24;
+    I.blas = s.blas;
+    G.inst.d[i] = I;
+    G.sb.d[i].dx = vec3(0);
+    G.sb.d[i].dth = vec3(0);
+    G.sb.d[i].mask = i == G.grabBody ? 3u : 0u;  // the mouse wakes a sleeper as a blow would (wake.comp)
+    G.sb.d[i].invM = 0.0;
+    G.sb.d[i].iiD = vec3(0);
+    G.sb.d[i].iiO = vec3(0);
+    if (stc) return;
+    if (((G.tick - (G.sb.d[i].rush >> 12)) & 0xFFFFFu) > 2u) G.sb.d[i].rush = 0;
+    for (uint c = 0; c < COLORS / 2; c++) G.nCol.d[i * (COLORS / 2) + c] = 0;
+    if (asleep) {
+        G.sb.d[i].v = ivec3(0);
+        G.sb.d[i].w = ivec3(0);
+        G.pose.d[i].still = p.still + G.dt;
+        // A sleeper next to an awake body keeps its rays, so that body does not lose half of its contacts. The others
+        // hand their contacts on from tick to tick, so that they wake up with the weight already on them and nothing
+        // sags.
+        if (b.touch + 1 != G.tick && p.still >= G.sleepTime + G.dt) {
+            for (uint u = 0; u < s.units; u++) {
+                uvec2 o = G.unitOld.d[b.unitFirst + u];
+                uint t = o.y > 0 ? atomicAdd(G.cnt.d.kept, o.y) + o.y : 0;
+                if (t > G.maxPatches / 2) o.y = 0;
+                for (uint k = 0; k < o.y; k++) G.patchNew.d[G.maxPatches - t + k] = G.patchOld.d[o.x + k];
+                G.unitNew.d[b.unitFirst + u] = uvec2(G.maxPatches - t, o.y);
+            }
+            return;
+        }
+    } else {
+        G.sb.d[i].invM = b.invM;
+        setInertia(i, p.q, b.invI);
+        atomicAdd(G.cnt.d.awake, 1);
+        if (pc.p0 == 1)
+            atomicMax(G.cnt.d.maxSpeed, uint(min(length(velV(i)) + length(velW(i)) * s.radius, 1000.0) * 1000.0));
+    }
+    uint ub = atomicAdd(G.cnt.d.units, s.units);
+    for (uint u = 0; u < s.units; u++) {
+        uint first = u * UNIT_RAYS, n = min(s.sampleCount - first, UNIT_RAYS);
+        n = clamp(uint(ceil(float(n) * G.quality)), min(n, 32u), n);
+        uint jobs = (n + JOB_RAYS - 1) / JOB_RAYS, jb = atomicAdd(G.cnt.d.jobs, jobs);
+        if (jb + jobs > G.maxJobs) {
+            atomicAdd(G.cnt.d.dropped, 1);
+            jobs = 0;
+        }
+        for (uint j = 0; j < jobs; j++) {
+            JobG J;
+            J.body = i;
+            J.sampleFirst = s.sampleFirst + first + j * JOB_RAYS;
+            J.count = min(n - j * JOB_RAYS, JOB_RAYS);
+            J.pad0 = first + j * JOB_RAYS;
+            G.job.d[jb + j] = J;
+        }
+        UnitG U;
+        U.slot = b.unitFirst + u;
+        U.body = i;
+        U.firstJob = jb;
+        U.jobs = jobs;
+        G.unit.d[ub + u] = U;
+        atomicAdd(G.cnt.d.rays, n);
+    }
+}

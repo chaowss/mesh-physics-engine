@@ -1,0 +1,387 @@
+#version 460
+#extension GL_GOOGLE_include_directive : require
+#include "common.glsl"
+// Stage 2. Per body: group its hits by partner and direction, turn every group into one contact patch of at most
+// four points, and carry over impulses and colour from the matching patch of the last tick.
+layout(local_size_x = 32) in;
+
+struct Group {
+    vec3 b;
+    float w;
+    vec3 a;
+    float f;
+};  // sums over its hits: normals of the partner, count, own normals, flatness
+
+Group grp[UNIT_PATCHES];
+vec3 cN[UNIT_PATCHES], oN[UNIT_PATCHES], e1[UNIT_PATCHES], e2[UNIT_PATCHES];
+uint cO[UNIT_PATCHES], oB[UNIT_PATCHES], oK[UNIT_PATCHES], slotOf[UNIT_PATCHES], deep[UNIT_PATCHES];
+uint cF[UNIT_PATCHES], kO[UNIT_PATCHES];  // the old patch a group was grown from; old patches that are kept as they are
+vec4 bs[UNIT_PATCHES];
+uvec4 bi[UNIT_PATCHES];
+float smin[UNIT_PATCHES], apart[UNIT_PATCHES];
+
+vec3 gapOf(HitG H) { return vec3(unpackHalf2x16(H.gapXY), unpackHalf2x16(H.gapZs & 0xFFFFu).x); }
+
+float flatOf(HitG H) { return float(H.gapZs >> 26) / 63.0; }
+
+uint sampleOf(HitG H) { return (H.gapZs >> 16) & 1023u; }
+
+vec3 normalOf(Group g) {  // the flatter of the two surfaces decides the contact normal
+    float l = length(g.b);
+    vec3 N = g.b / max(l, 1e-9) / (1.002 - min(l / g.w, 1.0));
+    if (g.f > 0.0) {
+        float la = length(g.a);
+        N += g.a / max(la, 1e-9) * (g.f / g.w) / (1.002 - min(la / g.f, 1.0));
+    }
+    return normalize(N);
+}
+
+bool atRest(uint i) {
+    return (G.body.d[i].flags & F_ACTIVE) != 0 && (G.sb.d[i].invM == 0.0 || (G.sb.d[i].alarm >> 3) == G.tick);
+}  // when the rays flew: scenery, asleep, or woken up just now
+
+bool onePartner(uint a, uint b) { return a == b || (G.body.d[a].flags & G.body.d[b].flags & F_STATIC) != 0; }
+
+float heldBy(PatchG P) {
+    float J = 0.0;
+    for (uint k = 0; k < (P.info & 15u); k++) J += P.imp[k].x;
+    return J;
+}
+
+#define FOR_HITS(U, h)                           \
+    for (uint _j = 0; _j < U.jobs; _j++) {       \
+        uvec2 _r = G.jobHits.d[U.firstJob + _j]; \
+        for (uint h = _r.x; h < _r.x + _r.y; h++) {
+#define END_HITS \
+    }            \
+    }
+#define NEW_GROUP 32u  // hits are marked with 1 + old patch, or NEW_GROUP + group
+
+void main() {
+    uint ui = gl_GlobalInvocationID.x;
+    if (ui >= G.cnt.d.units) return;
+    UnitG U = G.unit.d[ui];
+    HitRef hits = G.hit;
+    // Groups are grown around last tick's patches first, in the same order, then around the deepest hit that is left.
+    // Reusing the old directions keeps the contact set from flickering while things rest.
+    uvec2 ob = G.unitOld.d[U.slot];
+    uint no = 0, np = 0, seed = ~0u;
+    float best = 1e9;
+    for (uint k = ob.x; k < ob.x + ob.y; k++) {
+        vec3 m = G.patchOld.d[k].n;
+        uint b = G.patchOld.d[k].b;
+        bool dup = false;
+        for (uint c = 0; c < no; c++) dup = dup || (oB[c] == b && dot(oN[c], m) > 0.93);
+        if (!dup) {
+            oN[no] = m;
+            oB[no] = b;
+            oK[no] = k;
+            grp[no] = Group(vec3(0), 0.0, vec3(0), 0.0);
+            no++;
+        }
+    }
+    FOR_HITS(U, h)
+    HitG H = hits.d[h];
+    vec3 nb = octUnpack(H.nB), na = octUnpack(H.nA);
+    float f = flatOf(H);
+    vec3 d = normalize(nb - na * f);
+    uint c = 0;
+    while (c < no && !(oB[c] == H.other && dot(d, oN[c]) > G.clusterCos)) c++;
+    if (c < no) {
+        hits.d[h].other = H.other | (c + 1) << 24;
+        grp[c].b += nb;
+        grp[c].a -= na * f;
+        grp[c].w += 1.0;
+        grp[c].f += f;
+    } else {
+        float s = dot(gapOf(H), nb);
+        if (s < best) {
+            best = s;
+            seed = h;
+        }
+    }
+    END_HITS
+    for (uint c = 0; c < no; c++)
+        if (grp[c].w > 0.0) {
+            slotOf[c] = np;
+            cN[np] = normalOf(grp[c]);
+            cO[np] = oB[c];
+            cF[np] = oK[c];
+            np++;
+        }
+    while (seed != ~0u && np < UNIT_PATCHES) {
+        HitG S = hits.d[seed];
+        vec3 ms = normalize(octUnpack(S.nB) - octUnpack(S.nA) * flatOf(S));
+        uint so = S.other & 0xFFFFFFu;
+        Group g = Group(vec3(0), 0.0, vec3(0), 0.0);
+        best = 1e9;
+        seed = ~0u;
+        FOR_HITS(U, h)
+        HitG H = hits.d[h];
+        if ((H.other >> 24) != 0) continue;
+        vec3 nb = octUnpack(H.nB), na = octUnpack(H.nA);
+        float f = flatOf(H);
+        if (H.other == so && dot(normalize(nb - na * f), ms) > G.clusterCos) {
+            hits.d[h].other = H.other | (NEW_GROUP + np) << 24;
+            g.b += nb;
+            g.a -= na * f;
+            g.w += 1.0;
+            g.f += f;
+        } else {
+            float s = dot(gapOf(H), nb);
+            if (s < best) {
+                best = s;
+                seed = h;
+            }
+        }
+        END_HITS
+        if (g.w == 0.0) break;
+        cN[np] = normalOf(g);
+        cO[np] = so;
+        cF[np] = ~0u;
+        np++;
+    }
+    // What was asleep when the rays flew has not moved: its old contacts with other sleepers and with scenery still
+    // hold.
+    uint a = U.body, nk = 0;
+    bool restA = atRest(a);
+    if (restA)
+        for (uint k = ob.x; k < ob.x + ob.y && np + nk < UNIT_PATCHES; k++)
+            if (atRest(G.patchOld.d[k].b)) kO[nk++] = k;
+    // A sleeper that loses a contact which carried some of its weight has to look after itself again.
+    float light = 0.1 * length(G.gravity) * G.h;  // a tenth of what gravity does to a body in one substep
+    for (uint k = ob.x; k < ob.x + ob.y; k++) {
+        uint b = G.patchOld.d[k].b;
+        if (atRest(b) && (restA || (G.body.d[b].flags & F_STATIC) != 0)) continue;
+        bool still = false;
+        for (uint c = 0; c < np; c++) still = still || cO[c] == b;
+        if (still) continue;
+        uint s = G.sb.d[a].invM == 0.0 ? a : b;
+        if (G.sb.d[s].invM == 0.0 && heldBy(G.patchOld.d[k]) * G.body.d[s].invM > light) G.pose.d[s].still = 0.0;
+    }
+    uint base = np + nk > 0 ? atomicAdd(G.cnt.d.patches, np + nk) : 0;
+    if (base + np + nk > patchRoom()) {
+        atomicAdd(G.cnt.d.dropped, np + nk);
+        np = nk = 0;
+    }
+    G.unitNew.d[U.slot] = uvec2(base, np + nk);
+    for (uint j = 0; j < nk; j++) {
+        PatchG P = G.patchOld.d[kO[j]];
+        bool fa = G.sb.d[a].invM == 0.0, fb = G.sb.d[P.b].invM == 0.0;
+        P.vn0 = 0.0;
+        for (uint z = 0; z < 4; z++) P.imp[z] *= G.warm;
+        P.info = (P.info & ~(0x3FF0u)) | (fa && fb ? 0u : claimColor(a, P.b, fa, fb, (P.info >> 4) & 255u)) << 4 |
+                 (fb ? 1u : 0u) << 12 | (fa ? 1u : 0u) << 13;
+        G.patchNew.d[base + np + j] = P;
+    }
+    if (np == 0) return;
+
+    PoseG PA = G.pose.d[a];
+    mat3 R = qmat(PA.q);
+    BodyG BA = G.body.d[a];
+    float radius = G.shape.d[BA.shape].radius;
+    vec3 va = velV(a), wa = velW(a);
+    vec2 ma = unpackHalf2x16(BA.matl);
+    float pen = 0.0;
+    bool fixedA = G.sb.d[a].invM == 0.0;
+    // per group: its deepest hit and the extremes along four diagonals fixed to the body
+    for (uint c = 0; c < np; c++) {
+        vec3 N = cN[c], ax = R[0];
+        if (abs(dot(R[1], N)) < abs(dot(ax, N)) - 0.1) ax = R[1];
+        if (abs(dot(R[2], N)) < abs(dot(ax, N)) - 0.1) ax = R[2];
+        e1[c] = normalize(ax - N * dot(ax, N));
+        e2[c] = cross(N, e1[c]);
+        bs[c] = vec4(-1e9);
+        bi[c] = uvec4(~0u);
+        smin[c] = 1e9;
+        deep[c] = ~0u;
+    }
+    FOR_HITS(U, h)
+    HitG H = hits.d[h];
+    uint t = H.other >> 24;
+    if (t == 0) continue;
+    uint c = t >= NEW_GROUP ? t - NEW_GROUP : slotOf[t - 1];
+    float s = dot(gapOf(H), cN[c]);
+    if (s < smin[c]) {
+        smin[c] = s;
+        deep[c] = h;
+    }
+    float x = dot(H.rs, e1[c]), y = dot(H.rs, e2[c]);
+    vec4 sc = vec4(x + y, -x - y, x - y, y - x) - 4.0 * s;
+    bvec4 g = greaterThan(sc, bs[c]);
+    bs[c] = mix(bs[c], sc, g);
+    bi[c] = mix(bi[c], uvec4(h), g);
+    END_HITS
+    // Two things that got stuck inside each other push apart on opposite sides at once. No motion can satisfy both;
+    // they would squeeze harder and harder until one of them shoots out. So look for the small move that suits the
+    // contacts with one partner best (scenery counts as one partner), and forgive what then still overlaps.
+    bool tight = false;
+    for (uint c = 0; c < np; c++) {
+        apart[c] = 0.0;
+        for (uint d = 0; d < c; d++)
+            tight = tight || (smin[c] + smin[d] < -5e-4 && dot(cN[c], cN[d]) < -0.3 && onePartner(cO[c], cO[d]));
+    }
+    for (uint todo = tight ? (1u << np) - 1u : 0u; todo != 0;) {
+        uint set = 0, f = uint(findLSB(todo));
+        for (uint c = f; c < np; c++)
+            if ((todo >> c & 1u) != 0 && onePartner(cO[f], cO[c])) set |= 1u << c;
+        todo &= ~set;
+        vec3 x = vec3(0), th = vec3(0);
+        float turn = 4.0 / (radius * radius);
+        for (uint it = 0; it <= 10; it++) {
+            vec3 mx = vec3(0), mt = vec3(0);
+            float n = 0.0;
+            for (uint c = f; c < np; c++)
+                if ((set >> c & 1u) != 0) {
+                    vec3 an = cross(hits.d[deep[c]].rs, cN[c]);
+                    float e = -smin[c] - dot(x, cN[c]) - dot(th, an);
+                    if (e <= 0.0) continue;
+                    if (it == 10) {
+                        apart[c] = e;
+                        continue;
+                    }
+                    e /= 1.0 + turn * dot(an, an);
+                    mx += cN[c] * e;
+                    mt += an * (turn * e);
+                    n += 1.0;
+                }
+            if (n == 0.0) break;
+            x += mx / n;
+            th += mt / n;
+        }
+    }
+    for (uint c = 0; c < np; c++) {
+        vec3 N = cN[c];
+        uint b = cO[c];
+        uint pick[4];
+        uint n = 0;
+        bool has = false;
+        for (uint k = 0; k < 4; k++) {
+            bool dup = false;
+            for (uint z = 0; z < n; z++) dup = dup || pick[z] == bi[c][k];
+            if (!dup) {
+                pick[n++] = bi[c][k];
+                has = has || dot(gapOf(hits.d[bi[c][k]]), N) < smin[c] + 5e-4;
+            }
+        }
+        if (!has) {
+            if (n < 4)
+                pick[n++] = deep[c];
+            else {
+                uint z0 = 0;
+                float bd = 1e9;
+                vec3 dr = hits.d[deep[c]].rs;
+                for (uint z = 0; z < 4; z++) {
+                    vec3 q = hits.d[pick[z]].rs - dr;
+                    float d = dot(q, q);
+                    if (d < bd) {
+                        bd = d;
+                        z0 = z;
+                    }
+                }
+                pick[z0] = deep[c];
+            }
+        }
+        PoseG PB = G.pose.d[b];
+        BodyG BB = G.body.d[b];
+        vec3 ab = PA.x - PB.x;
+        vec2 mb = unpackHalf2x16(BB.matl);
+        PatchG P;
+        P.a = a;
+        P.b = b;
+        P.n = N;
+        P.ab = ab;
+        P.matl = packHalf2x16(vec2(sqrt(ma.x * mb.x), max(ma.y, mb.y)));
+        uint sm[4] = uint[4](1023, 1023, 1023, 1023);
+        vec3 cen = vec3(0);
+        for (uint z = 0; z < 4; z++) {
+            P.p[z].rA = vec3(0);
+            P.p[z].sep = 0.0;
+            P.imp[z] = vec3(0);
+        }
+        for (uint z = 0; z < n; z++) {
+            HitG H = hits.d[pick[z]];
+            float s = dot(gapOf(H), N);
+            P.p[z].sep = s + apart[c];
+            P.p[z].rA = H.rs - N * (0.5 * s);
+            sm[z] = sampleOf(H);
+            cen += P.p[z].rA;
+            pen = max(pen, -s);
+        }
+        cen /= float(n);
+        P.cen = rotInv(PA.q, cen);
+        P.smp01 = sm[0] | sm[1] << 16;
+        P.smp23 = sm[2] | sm[3] << 16;
+        bool fixedB = G.sb.d[b].invM == 0.0;
+        vec3 vA = va + cross(wa, cen);
+        P.vn0 = dot(vA - (fixedB ? vec3(0) : velV(b) + cross(velW(b), cen + ab)), N);
+        // last tick's patch
+        uint bo = cF[c];
+        float bq = 0.7;
+        if (bo == ~0u)
+            for (uint k = ob.x; k < ob.x + ob.y; k++) {
+                if (G.patchOld.d[k].b != b) continue;
+                float cs = dot(G.patchOld.d[k].n, N);
+                if (cs < 0.8) continue;
+                float q = length(G.patchOld.d[k].cen - P.cen) / radius + 1.0 - cs;
+                if (q < bq) {
+                    bq = q;
+                    bo = k;
+                }
+            }
+        uint col = 255;
+        float held = 0.0;
+        if (bo != ~0u) {
+            PatchG O = G.patchOld.d[bo];
+            vec3 t1, t2, o1, o2;
+            basis(N, t1, t2);
+            basis(O.n, o1, o2);
+            uint os[4] = uint[4](O.smp01 & 0xFFFFu, O.smp01 >> 16, O.smp23 & 0xFFFFu, O.smp23 >> 16);
+            uint oc = O.info & 15u;
+            float tot = heldBy(O), got = 0.0;
+            vec3 ft = vec3(0), fg = vec3(0);
+            bool um[4];
+            uint nu = 0;
+            for (uint k = 0; k < oc; k++) {
+                ft += o1 * O.imp[k].y + o2 * O.imp[k].z;
+            }
+            for (uint z = 0; z < n; z++) {
+                um[z] = true;
+                for (uint k = 0; k < oc; k++)
+                    if (os[k] == sm[z]) {
+                        vec3 f = o1 * O.imp[k].y + o2 * O.imp[k].z;
+                        P.imp[z] = vec3(O.imp[k].x, dot(f, t1), dot(f, t2));
+                        got += O.imp[k].x;
+                        fg += f;
+                        um[z] = false;
+                    }
+                if (um[z]) nu++;
+            }
+            if (nu > 0) {
+                vec3 f = (ft - fg) / float(nu);
+                for (uint z = 0; z < n; z++)
+                    if (um[z]) P.imp[z] = vec3(max(0.0, tot - got) / float(nu), dot(f, t1), dot(f, t2));
+            }
+            for (uint z = 0; z < n; z++) P.imp[z] *= G.warm;
+            col = claimColor(a, b, fixedA, fixedB, (O.info >> 4) & 255u);
+            held = tot;
+        }
+        // awake bodies keep their sleeping neighbours alert, and wake them by moving while they press on them
+        float wake = 4.0 * G.sleepV * G.sleepV + 0.0025;
+        if (fixedB && BB.invM > 0.0) {
+            G.body.d[b].touch = G.tick;
+            G.body.d[b].toucher = a;
+            if (dot(vA, vA) > wake && (P.vn0 < -G.sleepV || held * BB.invM > light)) G.pose.d[b].still = 0.0;
+        }
+        if (fixedA) {
+            G.body.d[a].touch = G.tick;
+            G.body.d[a].toucher = b;
+            vec3 vB = velV(b) + cross(velW(b), cen + ab);
+            if (dot(vB, vB) > wake && (P.vn0 < -G.sleepV || held * BA.invM > light)) G.pose.d[a].still = 0.0;
+        }
+        P.info = n | col << 4 | (fixedB ? 1u : 0u) << 12 | (fixedA ? 1u : 0u) << 13 |
+                 ((BA.flags & F_FRAGILE) != 0 ? 1u : 0u) << 14 | ((BB.flags & F_FRAGILE) != 0 ? 1u : 0u) << 15;
+        G.patchNew.d[base + c] = P;
+    }
+    atomicMax(G.cnt.d.maxPen, uint(pen * 1e6));
+}

@@ -1,0 +1,68 @@
+#version 460
+#extension GL_GOOGLE_include_directive : require
+#include "common.glsl"
+#include "rcommon.glsl"
+// Blend this frame's noisy light with the last frame's, following every surface point as it moves.
+layout(local_size_x = 8, local_size_y = 8) in;
+
+void main() {
+    ivec2 px = ivec2(gl_GlobalInvocationID.xy), sz = ivec2(V.w, V.h), was = ivec2(V.pw, V.ph);
+    if (any(greaterThanEqual(px, sz))) return;
+    uint i = px.y * V.w + px.x;
+    GbufG g = V.gbuf.d[i];
+    vec4 cur = unpack4(V.irr.d[i]);
+    vec3 col = cur.rgb;
+    if (g.id == SKY_ID) {
+        V.hist.d[i] = pack4(vec4(0));
+        V.ping.d[i] = pack4(vec4(0));
+        return;
+    }
+    vec3 n = octUnpack(g.n);
+    vec4 h = vec4(0);
+    float w = 0.0;
+    if (V.reset == 0) {
+        MotG m = V.mot.d[i];
+        vec2 p = m.uv * vec2(was) - 0.5;
+        ivec2 b = ivec2(floor(p));
+        vec2 f = p - vec2(b);
+        for (int k = 0; k < 4; k++) {
+            ivec2 q = b + ivec2(k & 1, k >> 1);
+            if (any(lessThan(q, ivec2(0))) || any(greaterThanEqual(q, was))) continue;
+            uint j = q.y * V.pw + q.x;
+            GbufG o = V.gbufPrev.d[j];
+            if (o.id != g.id || abs(o.t - m.t) > 0.03 * m.t + 0.01 || dot(octUnpack(o.n), n) < 0.7) continue;
+            float a = ((k & 1) != 0 ? f.x : 1.0 - f.x) * ((k >> 1) != 0 ? f.y : 1.0 - f.y);
+            h += unpack4(V.histPrev.d[j]) * a;
+            w += a;
+        }
+    }
+    float cnt = 0.0;
+    vec3 old = col;
+    if (w > 0.05) {
+        h /= w;
+        cnt = h.a;
+        old = h.rgb;
+    }
+    // keep the history inside the range of this frame's neighbourhood, so moving shadows do not smear
+    vec3 m1 = vec3(0), m2 = vec3(0);
+    float c = 0.0;
+    for (int y = -2; y <= 2; y++)
+        for (int x = -2; x <= 2; x++) {
+            ivec2 q = px + ivec2(x, y) * 2;
+            if (any(lessThan(q, ivec2(0))) || any(greaterThanEqual(q, sz))) continue;
+            uint j = q.y * V.w + q.x;
+            if (V.gbuf.d[j].id != g.id || dot(octUnpack(V.gbuf.d[j].n), n) < 0.8) continue;
+            vec3 v = unpack4(V.irr.d[j]).rgb;
+            m1 += v;
+            m2 += v * v;
+            c += 1.0;
+        }
+    m1 /= max(c, 1.0);
+    m2 /= max(c, 1.0);
+    vec3 sg = sqrt(max(m2 - m1 * m1, vec3(0)));
+    if (c > 3.0) old = clamp(old, m1 - sg * 1.2 - 0.02, m1 + sg * 1.2 + 0.02);
+    cnt = min(cnt + 1.0, 28.0);
+    vec3 r = mix(old, col, 1.0 / cnt);
+    V.hist.d[i] = pack4(vec4(r, cnt));
+    V.ping.d[i] = pack4(vec4(r, max(lum(sg), 0.02) / sqrt(cnt)));
+}

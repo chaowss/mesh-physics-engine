@@ -1,0 +1,70 @@
+#version 460
+#extension GL_GOOGLE_include_directive : require
+#include "common.glsl"
+#include "pcommon.glsl"
+// Sort particles into grid cells by counting. p0: 0 count, 1 scan inside blocks, 2 scan the block sums, 3 add them, 4
+// scatter.
+layout(local_size_x = 256) in;
+shared uint t[256];
+
+void scan(uint i) {  // exclusive prefix sum of t[]
+    for (uint s = 1; s < 256; s <<= 1) {
+        if ((i & (2 * s - 1)) == 2 * s - 1) t[i] += t[i - s];
+        barrier();
+    }
+    if (i == 255) t[255] = 0;
+    barrier();
+    for (uint s = 128; s > 0; s >>= 1) {
+        if ((i & (2 * s - 1)) == 2 * s - 1) {
+            uint x = t[i - s];
+            t[i - s] = t[i];
+            t[i] += x;
+        }
+        barrier();
+    }
+}
+
+void main() {
+    uint i = gl_GlobalInvocationID.x, l = gl_LocalInvocationID.x, b = gl_WorkGroupID.x;
+    if (pc.p0 == 0) {
+        if (i >= S.count) return;
+        uint c = cellId(cellXyz(S.part.d[i].p));
+        S.cellOf.d[i] = c;
+        atomicAdd(S.cellCount.d[c], 1);
+        return;
+    }
+    if (pc.p0 == 4) {
+        if (i >= S.count) return;
+        uint c = S.cellOf.d[i], k = S.cellStart.d[c] + atomicAdd(S.cellCount.d[c], ~0u) - 1u;
+        PartG P = S.part.d[i];
+        S.s0.d[k].p = P.p;
+        S.s0.d[k].id = i | P.mat << 24;
+        S.sx.d[k] = vec4(P.x, P.invM);
+        return;
+    }
+    if (pc.p0 == 3) {
+        S.cellStart.d[i] += S.blockSum.d[i / PGRID_BLOCK];
+        return;
+    }
+    if (pc.p0 == 1) {
+        uint n = S.cellCount.d[i];
+        t[l] = n;
+        barrier();
+        scan(l);
+        S.cellStart.d[i] = t[l];
+        if (l == 255) S.blockSum.d[b] = t[255] + n;
+        return;
+    }
+    uint n = S.cells / PGRID_BLOCK, w = (n + 255) / 256, a = l * w, e = 0;
+    for (uint k = a; k < min(a + w, n); k++) e += S.blockSum.d[k];
+    t[l] = e;
+    barrier();
+    scan(l);
+    uint r = t[l];
+    for (uint k = a; k < min(a + w, n); k++) {
+        uint x = S.blockSum.d[k];
+        S.blockSum.d[k] = r;
+        r += x;
+    }
+    if (l == 0) S.cellStart.d[S.cells] = S.count;
+}

@@ -1,0 +1,186 @@
+#version 460
+#extension GL_GOOGLE_include_directive : require
+#include "common.glsl"
+#extension GL_EXT_ray_query : require
+layout(set = 0, binding = 0) uniform accelerationStructureEXT scene[2];  // 0: the bodies, 1: all that the picture shows
+#include "pcommon.glsl"
+// Particle contacts, one iteration: averaged corrections with friction from the neighbours in the grid, then the mesh
+// triangles found by the rays, which push back on their bodies. p0: read s0 (0) or s1 (1). p1 = 1: last one, store the
+// result. The last one also looks at the way the particle has come since the start of the tick, as seen from each
+// moving body near it. If that way crosses the body's surface, the triangle there is the right one from now on and the
+// particle stays outside.
+layout(local_size_x = 64) in;
+
+void main() {
+    uint k = gl_GlobalInvocationID.x;
+    if (k >= S.count) return;
+    PSortRef src = pc.p0 == 0 ? S.s0 : S.s1, dst = pc.p0 == 0 ? S.s1 : S.s0;
+    PSortG A = src.d[k];
+    vec4 X = S.sx.d[k];
+    float w = X.w;
+    if (w == 0.0) {
+        dst.d[k] = A;
+        return;
+    }
+    uint i = A.id & 0xFFFFFFu, mi = A.id >> 24;
+    PMatG m = S.mat.d[mi];
+    vec3 p = A.p, x = X.xyz, sum = vec3(0), ease = vec3(0), fix = vec3(0);
+    float cnt = 0.0, mr = m.r;
+    bool soft = (m.flags & PF_SOFT) != 0;
+    uint obj = soft ? S.part.d[i].obj : 0;
+    bool liq = (m.flags & PF_LIQUID) != 0;
+    float H = LIQ_H * mr, kg = liq ? 9.145 / (H * m.rest) : 0.0, li = liq ? S.lam.d[k] : 0.0, vw = 0.0;
+    vec3 press = vec3(0), flow = vec3(0);
+    ivec3 c = cellXyz(p);
+    uint xm = uint(c.x) & (S.dim.x - 1u);
+    bool row = xm > 0 && xm < S.dim.x - 1u;
+    uint rows = row ? 9 : 27;
+    for (uint q = 0; q < rows; q++) {
+        ivec3 o = row ? ivec3(-1, int(q / 3) - 1, int(q % 3) - 1)
+                      : ivec3(int(q % 3) - 1, int((q / 3) % 3) - 1, int(q / 9) - 1);
+        uint id = cellId(c + o), b = S.cellStart.d[id], e = S.cellStart.d[id + (row ? 3 : 1)];
+        for (uint j = b; j < e; j++) {
+            if (j == k) continue;
+            PSortG B = src.d[j];
+            vec3 d = p - B.p;
+            float l2 = dot(d, d);
+            uint mj = B.id >> 24;
+            if (l2 < 1e-16) continue;
+            if (liq && mj == mi) {  // pressure from the density error, a little push at close range against clumping,
+                                    // and shared motion
+                if (l2 >= H * H) continue;
+                float u = sqrt(l2) / H, w3 = 1.0 - u * u, g = kg * (1.0 - u) * (1.0 - u), cl = w3 * w3 * w3 / 0.7;
+                cl *= cl;
+                press += d * ((-(li + S.lam.d[j]) + 0.002 * cl * cl / (kg * kg)) * g / (u * H));
+                w3 = w3 * w3 * w3;
+                flow += ((B.p - S.sx.d[j].xyz) - (p - x)) * w3;
+                vw += w3;
+                continue;
+            }
+            float R = mr + (mj == mi ? mr : S.mat.d[mj].r);
+            if (l2 >= R * R) continue;
+            if (soft && (S.mat.d[mj].flags & PF_SOFT) != 0) {
+                uint z = B.id & 0xFFFFFFu;
+                if (S.part.d[z].obj == obj) {
+                    vec3 g = S.rest.d[i] - S.rest.d[z];
+                    if (dot(g, g) < R * R * 1.2) continue;
+                }
+            }
+            float l = sqrt(l2), s = l - R;
+            vec3 n = d / l;
+            vec4 Y = S.sx.d[j];
+            float up = n.y > 0.0 ? B.p.y - Y.y : p.y - x.y,
+                  f = w / (w + Y.w * exp(-m.shock * n.y *
+                                         clamp(1.0 - up / (0.2 * S.h), 0.0,
+                                             1.0)));  // what lies below counts as heavier, unless it rises
+            vec3 rel = (p - x) - (B.p - Y.xyz), tn = rel - n * dot(rel, n);
+            float tl = length(tn), mu = mj == mi ? m.friction : sqrt(m.friction * S.mat.d[mj].friction);
+            float push = min(-s, max(0.0, -dot(rel, n))),
+                  out1 = min(-s - push, 0.25 * S.h);  // stop the approach, then ease old overlaps apart
+            sum += (n * push - tn * min(1.0, mu * -s / max(tl, 1e-12))) * f;
+            ease += n * (out1 * f);
+            fix += n * (0.4 * (-s - push - out1) * f);
+            cnt += 1.0;
+        }
+    }
+    if (cnt > 0.0) {  // easing apart never makes a grain faster than 0.25 m/s, or else a squeezed heap would burst:
+                      // every layer adds its bit
+        float c = S.omega / max(cnt, S.omega);
+        p += sum * c;
+        vec3 v0 = p - x, v1 = v0 + ease * c;
+        float l = length(v1), cap = max(length(v0), 0.25 * S.h);
+        fix *= c;
+        if (l > cap) {
+            fix += v1 * (1.0 - cap / l);
+            v1 *= cap / l;
+        }
+        p = x + v1 + fix;
+    }
+    if (liq) p += press + flow * (m.shock / (vw + 1.0));
+    x += fix;
+    vec3 pf = m.backing > 1.0 ? freeStep(x, S.part.d[i].v, m) : p;
+    for (uint y = 0; y < 2 * PTRIS;
+         y++) {  // moving bodies first, so that they cannot press a particle through what stands still
+        uint z = y % PTRIS;
+        PTriG T = S.tri.d[i * PTRIS + z];
+        if (T.body == ~0u) continue;
+        bool dyn = G.sb.d[T.body].invM > 0.0;
+        vec3 n;
+        float s;
+        if (dyn == (y >= PTRIS) || !triGap(T, p, m.skin, n, s) || s >= 0.0) continue;
+        SolveG V = G.sb.d[T.body];
+        vec3 rb = p - n * (m.skin + s) - G.pose.d[T.body].x, bv = vec3(0);
+        float wb = 0.0;
+        mat3 I = mat3(0.0);
+        if (dyn) {
+            I = symMat(V.iiD, V.iiO);
+            bv = velV(T.body) + cross(velW(T.body), rb);
+            vec3 an = cross(rb, n);
+            wb = (V.invM + dot(an, I * an)) * float(max(S.bodyCnt.d[T.body], 1u));
+        } else if (G.body.d[T.body].invM > 0.0 && length(p - x) > 0.4 * S.h)
+            G.pose.d[T.body].still = 0.0;  // a real knock wakes a sleeper
+        vec3 rel = p - x - bv * S.h, tn = rel - n * dot(rel, n);
+        float tl = length(tn), mu = sqrt(m.friction * unpackHalf2x16(G.body.d[T.body].matl).x);
+        vec3 t = tl > 1e-9 ? -tn * min(1.0, mu * -s / tl) : vec3(0);
+        float ap = -dot(rel, n), old = max(0.0, -s - max(0.0, ap));
+        vec3 fx = n * (min(0.8 * old, 0.5 * m.skin) * w / (w + wb));
+        p += (n * (-s - old + min(old, 0.25 * S.h)) + t) * (w / (w + wb)) + fx;
+        fix += fx;
+        x += fx;
+        if (dyn) {  // particles that are held up from behind carry more than their own weight
+            float free = -s, e = clamp(ap - 0.2 * s, 0.0, -s);
+            if (m.backing > 1.0) {
+                vec3 n2;
+                float s2;
+                free = triGap(T, pf, m.skin, n2, s2) ? max(-s2, 0.0) : 0.0;
+            }
+            float we = w / (1.0 + (m.backing - 1.0) * clamp((-s - free) / -s, 0.0, 1.0));
+            vec3 J = (n * e + t * (e / -s)) / (-S.h * (we + wb));
+            addVel(T.body, J * V.invM, I * cross(rb, J));
+        }
+    }
+    if (pc.p1 == 1)
+        for (uint z = 0; z < PTRIS; z++) {
+            uint b = S.tri.d[i * PTRIS + z].body;
+            if (b == ~0u || G.sb.d[b].invM == 0.0) continue;
+            bool again = false;
+            for (uint y = 0; y < z; y++) again = again || S.tri.d[i * PTRIS + y].body == b;
+            if (again) continue;
+            SolveG V = G.sb.d[b];
+            PoseG B = G.pose.d[b];
+            InstanceG M = G.inst.d[b];
+            vec3 l = rotInv(B.q, p - B.x), at = vec3(M.r0.w, M.r1.w, M.r2.w), o = S.start.d[i],
+                 d = at + vec3(dot(M.r0.xyz, l), dot(M.r1.xyz, l), dot(M.r2.xyz, l)) - o;
+            float len = length(d), t = 0.0;
+            for (uint y = 0; y < 4 && len > 1e-5; y++) {
+                rayQueryEXT rq;
+                rayQueryInitializeEXT(rq, scene[0], gl_RayFlagsOpaqueEXT, 0xFF, o, t, d / len, len);
+                while (rayQueryProceedEXT(rq)) {}
+                if (rayQueryGetIntersectionTypeEXT(rq, true) == gl_RayQueryCommittedIntersectionNoneEXT) break;
+                t = rayQueryGetIntersectionTEXT(rq, true) + 1e-5;
+                if (uint(rayQueryGetIntersectionInstanceCustomIndexEXT(rq, true)) != b) continue;
+                uint tri = uint(rayQueryGetIntersectionPrimitiveIndexEXT(rq, true));
+                vec3 nl = octUnpack(G.triNormal.d[G.shape.d[G.body.d[b].shape].triFirst + tri]);
+                if (dot(vec3(dot(M.r0.xyz, nl), dot(M.r1.xyz, nl), dot(M.r2.xyz, nl)), d) >= 0.0) break;
+                vec3 g = o + d * (t / len) - at, n = rot(B.q, nl),
+                     q = B.x + rot(B.q, M.r0.xyz * g.x + M.r1.xyz * g.y + M.r2.xyz * g.z) + n * m.skin,
+                     rb = q - n * m.skin - B.x;
+                mat3 I = symMat(V.iiD, V.iiO);
+                vec3 an = cross(rb, n);
+                float wb = (V.invM + dot(an, I * an)) * float(max(S.bodyCnt.d[b], 1u)),
+                      e = clamp(-dot(p - x - (velV(b) + cross(velW(b), rb)) * S.h, n), 0.0, length(q - p));
+                vec3 J = n * (e / (-S.h * (w / m.backing + wb)));
+                addVel(b, J * V.invM, I * cross(rb, J));
+                p = q;
+                S.tri.d[i * PTRIS + z].tri = tri;
+                break;
+            }
+        }
+    dst.d[k].p = p;
+    dst.d[k].id = A.id;
+    if (dot(fix, fix) > 0.0) {
+        S.sx.d[k].xyz = x;
+        S.part.d[i].x = x;
+    }
+    if (pc.p1 == 1) S.part.d[i].p = p;
+}

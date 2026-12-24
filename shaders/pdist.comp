@@ -1,0 +1,17 @@
+#version 460
+#extension GL_GOOGLE_include_directive : require
+#include "common.glsl"
+#include "pcommon.glsl"
+// Cloth springs of one colour (no two share a particle): p0 = first, p1 = count.
+layout(local_size_x = 64) in;
+
+void main() {
+    if (gl_GlobalInvocationID.x >= pc.p1) return;
+    DistG D = S.dist.d[pc.p0 + gl_GlobalInvocationID.x];
+    vec3 a = S.part.d[D.a].p, b = S.part.d[D.b].p, d = a - b;
+    float wa = S.part.d[D.a].invM, wb = S.part.d[D.b].invM, l = length(d);
+    if (wa + wb == 0.0 || l < 1e-9) return;
+    vec3 c = d * ((l - D.rest) / (l * (wa + wb + D.comp / (S.h * S.h))));
+    S.part.d[D.a].p = a - c * wa;
+    S.part.d[D.b].p = b + c * wb;
+}

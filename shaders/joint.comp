@@ -1,0 +1,162 @@
+#version 460
+#extension GL_GOOGLE_include_directive : require
+#include "common.glsl"
+// Joints of one colour (no two share a body). p0 = first entry, p1 = mode (0 warm start, 1 soft, 2 relax), p2 = count.
+layout(local_size_x = 64) in;
+vec3 va, wa, vb, wb;
+mat3 IA, IB;
+float ma, mb;
+
+void ang(vec3 ax, float d) {
+    wa -= IA * ax * d;
+    wb += IB * ax * d;
+}
+
+float kAng(vec3 ax) { return 1.0 / max(dot(ax, IA * ax) + dot(ax, IB * ax), 1e-12); }
+
+// one-sided angular row: keep c >= 0, where c grows with the relative turn about ax
+float limitRow(vec3 ax, float c, float acc, uint mode) {
+    float bias = 0.0, ms = 1.0, is = 0.0;
+    if (c > 0.0)
+        bias = c / G.h;
+    else if (mode == 1) {
+        bias = max(G.jBias * c, -4.0);
+        ms = G.jMass;
+        is = G.jImp;
+    }
+    float n = max(acc - kAng(ax) * ms * (dot(wb - wa, ax) + bias) - is * acc, 0.0);
+    ang(ax, n - acc);
+    return n;
+}
+
+void main() {
+    if (gl_GlobalInvocationID.x >= pc.p2) return;
+    uint i = G.jointColor.d[pc.p0 + gl_GlobalInvocationID.x];
+    JointG J = G.joint.d[i];
+    uint mode = pc.p1;
+    if (J.type == 0) return;
+    SolveG A = G.sb.d[J.a], B = G.sb.d[J.b];
+    ma = A.invM;
+    mb = B.invM;
+    if (ma + mb == 0.0) return;
+    IA = symMat(A.iiD, A.iiO);
+    IB = symMat(B.iiD, B.iiO);
+    const float S = float(1.0 / VEL_SCALE);
+    vec3 va0 = vec3(A.v) * S, wa0 = vec3(A.w) * S, vb0 = vec3(B.v) * S, wb0 = vec3(B.w) * S;
+    va = va0;
+    wa = wa0;
+    vb = vb0;
+    wb = wb0;
+    PoseG PA = G.pose.d[J.a], PB = G.pose.d[J.b];
+    vec3 ra = rot(PA.q, J.la), rb = rot(PB.q, J.lb);
+    vec4 qa = qmul(PA.q, J.qa), qb = qmul(PB.q, J.qb);
+    vec3 za = rot(qa, vec3(0, 0, 1)), zb = rot(qb, vec3(0, 0, 1)), t1, t2;
+    basis(za, t1, t2);
+    vec4 rel = qmul(vec4(-qa.xyz, qa.w), qb);
+    if (rel.w < 0.0) rel = -rel;
+    float twist = 2.0 * atan(rel.z, rel.w);
+    vec3 tax = za + zb;
+    tax = dot(tax, tax) > 1e-6 ? normalize(tax) : za;
+    vec3 cax = cross(za, zb);
+    float sc = length(cax);
+    cax = sc > 1e-6 ? cax / sc : t1;
+    float cone = atan(sc, dot(za, zb));
+    if (mode == 0) {
+        if ((ma == 0.0 || mb == 0.0) && (G.body.d[J.a].flags & G.body.d[J.b].flags & F_ACTIVE) == 0) {
+            G.joint.d[i].type = 0;
+            return;
+        }  // one side has shattered
+        // a moving part wakes the sleeping one it is attached to
+        float wake = 4.0 * G.sleepV * G.sleepV + 0.0025;
+        if (ma == 0.0 && dot(vb, vb) > wake) G.pose.d[J.a].still = 0.0;
+        if (mb == 0.0 && dot(va, va) > wake) G.pose.d[J.b].still = 0.0;
+        if (ma == 0.0 && hops(J.b) > 0) {
+            G.pose.d[J.a].still = 0.0;
+            G.sb.d[J.a].alarm = G.tick * 8u + hops(J.b) - 1u;
+        }
+        if (mb == 0.0 && hops(J.a) > 0) {
+            G.pose.d[J.b].still = 0.0;
+            G.sb.d[J.b].alarm = G.tick * 8u + hops(J.a) - 1u;
+        }
+        va -= J.imp * ma;
+        wa -= IA * cross(ra, J.imp);
+        vb += J.imp * mb;
+        wb += IB * cross(rb, J.imp);
+        if (J.type == J_WELD) {
+            wa -= IA * J.impA;
+            wb += IB * J.impA;
+        } else {
+            if (J.type == J_HINGE) {
+                ang(t1, J.impA.x);
+                ang(t2, J.impA.y);
+            }
+            ang(tax, J.iLo - J.iHi);
+            ang(cax, -J.iCone);
+        }
+    } else {
+        float br = mode == 1 ? G.jBias : 0.0, ms = mode == 1 ? G.jMass : 1.0, is = mode == 1 ? G.jImp : 0.0;
+        if (J.friction > 0.0) {
+            vec3 w = wb - wa;
+            float f = 1.0 - exp(-J.friction * G.h);
+            mat3 K = IA + IB;
+            vec3 d = -(inverse(K + mat3(1e-9)) * w) * f;
+            wa -= IA * d;
+            wb += IB * d;
+        }
+        if (J.type == J_WELD) {
+            vec3 e = rot(qa, 2.0 * rel.xyz);
+            vec3 d = -(inverse(IA + IB) * (wb - wa + e * br)) * ms - J.impA * is;
+            J.impA += d;
+            wa -= IA * d;
+            wb += IB * d;
+        } else {
+            if (J.type == J_HINGE) {
+                vec3 e = cross(za, zb);
+                float d1 = -kAng(t1) * ms * (dot(wb - wa, t1) + dot(e, t1) * br) - is * J.impA.x;
+                J.impA.x += d1;
+                ang(t1, d1);
+                float d2 = -kAng(t2) * ms * (dot(wb - wa, t2) + dot(e, t2) * br) - is * J.impA.y;
+                J.impA.y += d2;
+                ang(t2, d2);
+            }
+            if (J.lo <= J.hi) {
+                J.iLo = limitRow(tax, twist - J.lo, J.iLo, mode);
+                J.iHi = limitRow(-tax, J.hi - twist, J.iHi, mode);
+            }
+            if (J.cone < 3.1) J.iCone = limitRow(-cax, J.cone - cone, J.iCone, mode);
+        }
+        vec3 C = PB.x + rb - PA.x - ra, dv = vb + cross(wb, rb) - va - cross(wa, ra);
+        mat3 K;
+        for (int k = 0; k < 3; k++) {
+            vec3 e = vec3(0);
+            e[k] = 1.0;
+            K[k] = e * (ma + mb) + cross(IA * cross(ra, e), ra) + cross(IB * cross(rb, e), rb);
+        }
+        // like the contacts, a point that carries a lot gets stiffer instead of opening up
+        if (mode == 1) {
+            float o = G.jOmega *
+                      sqrt(clamp(length(J.imp) * (K[0][0] + K[1][1] + K[2][2]) / (720.0 * G.h), 1.0, G.jStiffMax)),
+                  a1 = 4.0 + G.h * o, a2 = G.h * o * a1;
+            is = 1.0 / (1.0 + a2);
+            ms = a2 * is;
+            br = o / a1;
+        }
+        C *= br;
+        C *= min(1.0,
+            5.0 / max(length(C), 1e-6));  // a joint that was torn wide open closes at a walking pace, not with a bang
+        vec3 d = -(inverse(K) * (dv + C)) * ms - J.imp * is;
+        J.imp += d;
+        va -= d * ma;
+        wa -= IA * cross(ra, d);
+        vb += d * mb;
+        wb += IB * cross(rb, d);
+        if (J.breakImp > 0.0 && mode == 2 && (length(J.imp) > J.breakImp * G.h)) G.joint.d[i].type = 0;
+        G.joint.d[i].imp = J.imp;
+        G.joint.d[i].impA = J.impA;
+        G.joint.d[i].iLo = J.iLo;
+        G.joint.d[i].iHi = J.iHi;
+        G.joint.d[i].iCone = J.iCone;
+    }
+    if (ma > 0.0) addVel(J.a, va - va0, wa - wa0);
+    if (mb > 0.0) addVel(J.b, vb - vb0, wb - wb0);
+}

@@ -1,0 +1,390 @@
+#version 460
+#extension GL_GOOGLE_include_directive : require
+#include "common.glsl"
+#include "rcommon.glsl"
+#extension GL_EXT_ray_query : require
+layout(set = 0, binding = 0) uniform accelerationStructureEXT scene[2];  // 0: the bodies, 1: all that the picture shows
+// Path tracing pass: primary ray (through mirrors and glass), sun shadow ray and one or two bounces of sky and sun
+// light.
+layout(local_size_x = 8, local_size_y = 8) in;
+
+struct Surf {
+    vec3 p, n, ng, col, prev;
+    uint flags, id, tri;
+    float t;
+    bool back;
+};
+
+#define NO_GLASS                                \
+    (0xFFu & ~(2u | MASK_STATIC | MASK_ASLEEP | \
+                 MASK_WATER))  // everything but glass and water, which let sun and sky light through
+#define NO_WATER (0xFFu & ~MASK_WATER)
+
+bool shoot(vec3 o, vec3 d, float tmax, uint mask, bool motion, out Surf s) {
+    rayQueryEXT rq;
+    rayQueryInitializeEXT(rq, scene[1], gl_RayFlagsOpaqueEXT, mask, o, 0.0, d, tmax);
+    while (rayQueryProceedEXT(rq)) {}
+    if (rayQueryGetIntersectionTypeEXT(rq, true) == gl_RayQueryCommittedIntersectionNoneEXT) return false;
+    uint b = uint(rayQueryGetIntersectionInstanceCustomIndexEXT(rq, true)),
+         t = uint(rayQueryGetIntersectionPrimitiveIndexEXT(rq, true));
+    vec2 bc = rayQueryGetIntersectionBarycentricsEXT(rq, true);
+    mat4x3 M = rayQueryGetIntersectionObjectToWorldEXT(rq, true);
+    uint fl = 0, tf, xf, vf;
+    vec3 base = vec3(1);
+    bool soft = b == SOFT_ID;
+    if (soft) {
+        PGlobG P = V.parts.d;
+        tf = P.softTriFirst;
+        xf = tf * 3;
+        vf = P.softVertFirst;
+    } else {
+        uint sh;
+        if ((b & PART_BIT) != 0) {
+            uint k = b & 0x7FFFFFu;
+            PMatG m = V.parts.d.mat.d[V.parts.d.part.d[k].mat];
+            sh = m.shape;
+            uint sd = hash(k * 13u + 5u);
+            base = m.color * (1.0 + m.vary * 1.2 * (rnd(sd) - 0.5));
+            fl = (m.flags & PF_GLASS) != 0 ? F_GLASS : 0u;
+        } else {
+            sh = G.body.d[b].shape;
+            fl = G.body.d[b].flags;
+            base = unpackUnorm4x8(G.body.d[b].color).rgb;
+            base *= base;
+        }
+        tf = G.shape.d[sh].triFirst;
+        xf = G.shape.d[sh].idxFirst;
+        vf = G.shape.d[sh].vertFirst;
+    }
+    uvec3 ix = uvec3(G.index.d[xf + t * 3], G.index.d[xf + t * 3 + 1], G.index.d[xf + t * 3 + 2]) + vf;
+    uvec2 a0 = G.vattr.d[ix.x], a1 = G.vattr.d[ix.y], a2 = G.vattr.d[ix.z];
+    vec3 w = vec3(1.0 - bc.x - bc.y, bc);
+    vec3 ng = octUnpack(G.triNormal.d[tf + t]), n0 = octUnpack(a0.x), n1 = octUnpack(a1.x), n2 = octUnpack(a2.x),
+         n = ng;
+    if (min(dot(n0, ng), min(dot(n1, ng), dot(n2, ng))) > (soft ? 0.5 : 0.75))
+        n = normalize(n0 * w.x + n1 * w.y + n2 * w.z);  // smooth, except across sharp edges
+    vec3 lp = G.vert.d[ix.x] * w.x + G.vert.d[ix.y] * w.y + G.vert.d[ix.z] * w.z;
+    s.t = rayQueryGetIntersectionTEXT(rq, true);
+    s.p = o + d * s.t;
+    s.ng = normalize(mat3(M) * ng);
+    s.n = normalize(mat3(M) * n);
+    s.back = dot(s.ng, d) > 0.0;
+    if (s.back) {
+        s.ng = -s.ng;
+        s.n = -s.n;
+    }
+    if (motion) {
+        if (soft) {
+            Vec3Ref q = V.parts.d.vertPrev;
+            s.prev = q.d[ix.x - vf] * w.x + q.d[ix.y - vf] * w.y + q.d[ix.z - vf] * w.z;
+        } else {
+            InstanceG I = V.instPrev.d[(b & PART_BIT) != 0 ? V.partPrev + (b & 0x7FFFFFu) : b];
+            vec4 l = vec4(lp, 1);
+            s.prev = I.blas == uvec2(0) ? s.p : vec3(dot(I.r0, l), dot(I.r1, l), dot(I.r2, l));
+        }
+    }
+    vec4 vc = unpackUnorm4x8(a0.y) * w.x + unpackUnorm4x8(a1.y) * w.y + unpackUnorm4x8(a2.y) * w.z;
+    vec3 c = mix(vec3(1), base, vc.a) * vc.rgb;
+    if ((fl & F_CHECKER) != 0) {
+        vec3 k = floor(s.p + s.ng * 0.01);
+        c *= mod(k.x + k.y + k.z, 2.0) < 0.5 ? 1.0 : 0.72;
+    }
+    s.col = c;
+    s.flags = fl;
+    s.id = b;
+    s.tri = t;
+    return true;
+}
+
+bool blocked(vec3 o, vec3 d) {
+    rayQueryEXT rq;
+    rayQueryInitializeEXT(
+        rq, scene[1], gl_RayFlagsOpaqueEXT | gl_RayFlagsTerminateOnFirstHitEXT, NO_GLASS, o, 0.0, d, 500.0);
+    while (rayQueryProceedEXT(rq)) {}
+    return rayQueryGetIntersectionTypeEXT(rq, true) != gl_RayQueryCommittedIntersectionNoneEXT;
+}
+
+// Smooth water. The places of the beads around x are averaged, near ones counting more. The surface lies one bead
+// radius away from that average (Zhu and Bridson 2005). Returns about the distance to it, negative inside.
+float surface(vec3 x, uint mat, float r, out vec3 n) {
+    PGRef Q = V.parts;
+    float h2 = 1.0 / (LIQ_H * LIQ_H * r * r), sum = 0.0;
+    vec3 g = vec3(0);
+    ivec3 c = ivec3(floor(x / Q.d.cell));
+    uvec3 dim = Q.d.dim;
+    uint xm = uint(c.x) & (dim.x - 1u);
+    bool row = xm > 0 && xm < dim.x - 1u;
+    uint rows = row ? 9 : 27;
+    for (uint q = 0; q < rows; q++) {
+        ivec3 o = row ? ivec3(-1, int(q / 3) - 1, int(q % 3) - 1)
+                      : ivec3(int(q % 3) - 1, int((q / 3) % 3) - 1, int(q / 9) - 1);
+        uvec3 k = uvec3(c + o) & (dim - 1u);
+        uint id = k.x + dim.x * (k.z + dim.z * k.y), e = Q.d.cellStart.d[id + (row ? 3 : 1)];
+        for (uint j = Q.d.cellStart.d[id]; j < e; j++) {
+            PSortG P = Q.d.s0.d[j];
+            vec3 d = P.p - x;
+            float w = 1.0 - dot(d, d) * h2;
+            if (w <= 0.0 || P.id >> 24 != mat) continue;
+            w *= w * w;
+            sum += w;
+            g += d * w;
+        }
+    }
+    if (sum == 0.0) {
+        n = vec3(0);
+        return r;
+    }
+    g /= sum;
+    float l = length(g);
+    n = -g / max(l, 1e-6);
+    return l - r;
+}
+
+// The first point where a ray enters water, if that comes before tmax. pane: it starts on glass that the water may lie
+// against.
+bool water(vec3 o, vec3 d, float tmax, bool pane, out float t, out vec3 n, out vec3 tint) {
+    t = 0.0;
+    n = vec3(0);
+    tint = vec3(1);
+    uint left = 32;
+    while (left > 0) {
+        rayQueryEXT rq;
+        rayQueryInitializeEXT(rq, scene[1], gl_RayFlagsOpaqueEXT, MASK_WATER, o, t, d, tmax);
+        while (rayQueryProceedEXT(rq)) {}
+        if (rayQueryGetIntersectionTypeEXT(rq, true) == gl_RayQueryCommittedIntersectionNoneEXT) return false;
+        PartG P = V.parts.d.part.d[uint(rayQueryGetIntersectionInstanceCustomIndexEXT(rq, true)) & 0x7FFFFFu];
+        PMatG m = V.parts.d.mat.d[P.mat];
+        float th = rayQueryGetIntersectionTEXT(rq, true), f0 = 0.0, t0 = 0.0;
+        vec3 n0 = vec3(0);
+        tint = m.color;
+        if (dot(o + d * th - P.x, d) < 0.0) t = th;  // else the ray starts inside a bead
+        for (uint i = 0; i < 10 && left > 0; i++, left--) {
+            float f = surface(o + d * t, P.mat, m.r, n);
+            if (t == 0.0 && pane && f < 0.8 * m.r) return true;
+            if (f < 0.0) {
+                if (i > 0) {
+                    float a = f0 / (f0 - f);
+                    t = mix(t0, t, a);
+                    n = mix(n0, n, a);
+                }
+                n = normalize(n);
+                if (pane && t < 1.6 * m.r) t = 0.0;
+                return true;
+            }
+            f0 = f;
+            t0 = t;
+            n0 = n;
+            t += 1.3 * max(f, 0.2 * m.r);
+            if (t > tmax) return false;
+        }
+    }
+    return false;
+}
+
+// How much of a way of length len leads through water: the grid cells it crosses, one after the other, each as full as
+// its beads fill it.
+float soaked(vec3 o, vec3 d, float len) {
+    PGRef Q = V.parts;
+    float cell = Q.d.cell, c = 0.0, t = 0.0;
+    len = min(len, 3.0);
+    ivec3 q = ivec3(floor(o / cell)), up = ivec3(step(0.0, d));
+    vec3 k = 1.0 / mix(d, vec3(1e-9), lessThan(abs(d), vec3(1e-9)));
+    for (uint i = 0; i < 160 && t < len; i++) {
+        vec3 b = (vec3(q + up) * cell - o) * k;
+        float e = max(t, min(min(b.x, min(b.y, b.z)), len));
+        uvec3 w = uvec3(q) & (Q.d.dim - 1u);
+        uint id = w.x + Q.d.dim.x * (w.z + Q.d.dim.z * w.y), a = Q.d.cellStart.d[id], n = Q.d.cellStart.d[id + 1] - a;
+        if (n > 0) {
+            PSortG P = Q.d.s0.d[a];
+            vec3 u = abs(P.p - (vec3(q) + 0.5) * cell);
+            if (max(u.x, max(u.y, u.z)) < 0.8 * cell && (Q.d.mat.d[P.id >> 24].flags & PF_LIQUID) != 0)
+                c += (e - t) * min(1.0, 0.25 * float(n));
+        }
+        t = e;
+        ivec3 m = up * 2 - 1;
+        q += b.x <= min(b.y, b.z) ? ivec3(m.x, 0, 0) : b.y <= b.z ? ivec3(0, m.y, 0) : ivec3(0, 0, m.z);
+    }
+    return c;
+}
+
+const vec3 SUN = vec3(1.0, 0.90, 0.76) * 3.4;
+
+vec3 sky(vec3 d, bool disc) {
+    float h = max(d.y, 0.0), s = max(dot(d, V.sun), 0.0);
+    vec3 c = mix(vec3(0.66, 0.78, 0.92), vec3(0.16, 0.34, 0.72), pow(h, 0.5));
+    c = mix(c, vec3(0.30, 0.31, 0.33), smoothstep(0.0, -0.12, d.y));
+    c += vec3(1.0, 0.8, 0.55) * (0.25 * pow(s, 24.0));
+    if (disc && s > 0.9997) c += SUN * 6.0;
+    return c * V.sky;
+}
+
+vec3 cosDir(vec3 n, inout uint s) {
+    vec3 a, b;
+    basis(n, a, b);
+    float r = sqrt(rnd(s)), p = 6.2831853 * rnd(s);
+    return normalize(a * (r * cos(p)) + b * (r * sin(p)) + n * sqrt(max(0.0, 1.0 - r * r)));
+}
+
+float sunVis(Surf s, inout uint sd, out float c) {
+    vec3 a, b;
+    basis(V.sun, a, b);
+    float r = 0.012 * sqrt(rnd(sd)), p = 6.2831853 * rnd(sd);
+    vec3 l = normalize(V.sun + a * r * cos(p) + b * r * sin(p));
+    c = dot(s.n, l);
+    if (c <= 0.0 || dot(s.ng, l) <= 0.0) {
+        c = 0.0;
+        return 0.0;
+    }
+    return blocked(s.p + s.ng * 2e-3, l) ? 0.0 : 1.0;
+}
+
+void main() {
+    uvec2 px = gl_GlobalInvocationID.xy;
+    if (px.x >= V.w || px.y >= V.h) return;
+    uint i = px.y * V.w + px.x;
+    uint sd = hash(px.x + px.y * 8192u + V.frame * 0x9E3779B9u);
+    vec2 uv = (vec2(px) + 0.5 + vec2(V.cam.jx, V.cam.jy)) / vec2(V.w, V.h);
+    vec3 o = V.cam.eye, d = camRay(V.cam, uv), thr = vec3(1);
+    float dist = 0.0;
+    Surf s;
+    bool hit = false;
+    vec3 add = vec3(0);
+    bool direct = true, inGlass = false, wet = false;
+    uint pane = ~0u, face = 0;
+    vec3 paneN = vec3(0), tint = vec3(1);
+    for (uint b = 0; b < 20; b++) {
+        hit = shoot(o, d, 1e4, NO_WATER, true, s);
+        if ((V.hasParts & 2u) != 0 && !wet && !inGlass) {
+            float tw;
+            vec3 n;
+            if (water(o, d, hit ? s.t : 200.0, pane != ~0u, tw, n, tint)) {
+                if (n == vec3(0) || tw == 0.0 && pane != ~0u) n = paneN;
+                if (dot(n, d) > -0.02) n = normalize(n - d * (dot(n, d) + 0.02));
+                o += d * tw;
+                dist += tw;
+                float F = 0.02 + 0.98 * pow(1.0 - max(0.0, -dot(d, n)), 5.0);
+                vec3 m = reflect(d, n), L;
+                Surf q;
+                if (shoot(o + n * 2e-3, m, 30.0, NO_GLASS, false, q))
+                    L = q.col * (SUN * (0.6 * max(dot(q.n, V.sun), 0.0)) + 0.6 * sky(q.n, false));
+                else
+                    L = sky(m, false) + SUN * (6.0 * pow(max(dot(m, V.sun), 0.0), 500.0));
+                add += thr * F * L;
+                thr *= 1.0 - F;
+                d = refract(d, n, 1.0 / 1.33);
+                wet = true;
+                direct = false;
+                hit = false;
+                continue;
+            }
+        }
+        if (wet) {
+            float l = soaked(o, d, hit ? s.t : 200.0);
+            thr *= exp((tint - 1.0) * (4.0 * l / (1.0 + 0.8 * l)));
+        }  // deep water stays blue instead of turning black
+        if (!hit) break;
+        dist += s.t;
+        if (s.id == pane && s.tri == face && s.t < 1e-3) {
+            o += d * (s.t + 1e-5);
+            hit = false;
+            continue;
+        }  // the face of the glass that the ray has just passed
+        float fr = pow(1.0 - max(0.0, -dot(d, s.n)), 5.0);
+        if ((s.flags & F_CHROME) != 0) {
+            thr *= mix(max(s.col, vec3(0.04)), vec3(1), fr);
+            d = reflect(d, s.n);
+            o = s.p + s.ng * 1e-3;
+            direct = false;
+            hit = false;
+            continue;
+        }
+        if ((s.flags & F_GLASS) != 0) {
+            float F = 0.04 + 0.96 * fr;
+            if (!s.back) add += thr * F * sky(reflect(d, s.n), false);
+            thr *= (1.0 - F) * mix(vec3(1), sqrt(s.col), 0.6);
+            float e = s.back ? 1.35 : 1.0 / 1.35;
+            vec3 q = refract(d, s.n, e);
+            if (dot(q, q) < 0.5) {
+                d = reflect(d, s.n);
+                o = s.p + s.ng * 1e-3;
+            } else {
+                d = q;
+                o = s.p;
+                pane = s.id;
+                face = s.tri;
+                paneN = s.ng;
+                inGlass = !s.back;
+            }
+            direct = false;
+            hit = false;
+            continue;
+        }
+        break;
+    }
+    GbufG g;
+    MotG m;
+    m.pad = 0;
+    vec3 E = vec3(0);
+    vec3 pw;
+    if (!hit) {
+        g.n = octPack(-d);
+        g.t = 1e4;
+        g.id = SKY_ID;
+        g.albedo = 0;
+        add += thr * sky(d, true);
+        pw = V.prev.eye + d * 1e4;
+    } else {
+        float haze = max(dist - 15.0, 0.0) / 45.0;
+        haze = 1.0 - exp(-haze * haze);
+        add += thr * haze * sky(normalize(vec3(d.x, 0, d.z) + vec3(1e-6)), false);
+        thr *= 1.0 - haze;  // far away the ground turns into sky
+        g.n = octPack(s.n);
+        g.t = dist;
+        g.id = s.id | (direct ? 0u : 1u << 24);
+        g.albedo = packUnorm4x8(vec4(sqrt(clamp(s.col * thr, 0.0, 1.0)), 1));
+        pw = direct ? s.prev : V.cam.eye + camRay(V.cam, uv) * dist;
+        float vis0 = 0.0, c0 = 0.0;
+        for (uint k = 0; k < V.spp; k++) {
+            float c, vis = sunVis(s, sd, c);
+            vec3 L = SUN * (vis * c);
+            vis0 += vis;
+            c0 = c;
+            vec3 o2 = s.p + s.ng * 2e-3, d2 = cosDir(s.n, sd), t2 = vec3(1);
+            for (uint b = 0; b < V.bounces; b++) {
+                Surf q;
+                if (!shoot(o2, d2, 200.0, NO_GLASS, false, q)) {
+                    L += t2 * sky(d2, false);
+                    break;
+                }
+                t2 *= max(q.col, vec3(0.02));
+                float cq, vq = sunVis(q, sd, cq);
+                L += t2 * SUN * (vq * cq);
+                if (b + 1 == V.bounces) L += t2 * 0.10;
+                o2 = q.p + q.ng * 2e-3;
+                d2 = cosDir(q.n, sd);
+            }
+            E += L;
+        }
+        E /= float(V.spp);
+        vis0 /= float(V.spp);
+        // a soft highlight of the sun
+        if (vis0 > 0.0) {
+            vec3 hv = normalize(V.sun - d);
+            float nh = max(dot(s.n, hv), 0.0), a2 = 0.02, dd = nh * nh * (a2 - 1.0) + 1.0, D = a2 / (3.14159 * dd * dd),
+                  F = 0.04 + 0.96 * pow(1.0 - max(dot(hv, V.sun), 0.0), 5.0);
+            add += thr * SUN * vis0 * max(dot(s.n, V.sun), 0.0) * min(D * F * 0.25, 4.0);
+        }
+    }
+    vec3 q = pw - V.prev.eye;
+    float z = dot(q, V.prev.fwd);
+    m.t = length(q);
+    m.uv = z > 1e-3 ? vec2(dot(q, V.prev.right) / (z * V.prev.tanY * V.prev.aspect),
+                          -dot(q, V.prev.up) / (z * V.prev.tanY)) *
+                              0.5 +
+                          0.5
+                    : vec2(-10);
+    V.gbuf.d[i] = g;
+    V.mot.d[i] = m;
+    V.direct.d[i] = pack4(vec4(add, 0));
+    V.irr.d[i] = pack4(vec4(min(E, vec3(60)), 1));
+}

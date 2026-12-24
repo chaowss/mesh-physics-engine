@@ -1,0 +1,25 @@
+#version 460
+#extension GL_GOOGLE_include_directive : require
+#include "common.glsl"
+// Sleepers put their contacts by (prepare.comp). Where the other side is awake now, the contact counts again from this
+// very tick: whoever wakes up finds the push of all its neighbours in place, not only its own half of it.
+layout(local_size_x = 64) in;
+
+void main() {
+    uint k = gl_GlobalInvocationID.x, n = G.cnt.d.kept;
+    if (k >= n || n > G.maxPatches / 2) return;
+    uint i = G.maxPatches - n + k, a = G.patchNew.d[i].a, b = G.patchNew.d[i].b;
+    bool fa = G.sb.d[a].invM == 0.0, fb = G.sb.d[b].invM == 0.0;
+    if (fa && fb) return;
+    uint at = atomicAdd(G.cnt.d.patches, 1);
+    if (at >= G.maxPatches - n) {
+        atomicAdd(G.cnt.d.dropped, 1);
+        return;
+    }
+    PatchG P = G.patchNew.d[i];
+    P.vn0 = 0.0;
+    for (uint z = 0; z < 4; z++) P.imp[z] *= G.warm;
+    P.info = (P.info & ~0x3FF0u) | claimColor(a, b, fa, fb, (P.info >> 4) & 255u) << 4 | (fb ? 1u : 0u) << 12 |
+             (fa ? 1u : 0u) << 13;
+    G.patchNew.d[at] = P;
+}

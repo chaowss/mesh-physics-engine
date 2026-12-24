@@ -1,0 +1,134 @@
+#version 460
+#extension GL_GOOGLE_include_directive : require
+#include "common.glsl"
+#extension GL_EXT_ray_query : require
+layout(set = 0, binding = 0) uniform accelerationStructureEXT scene[2];  // 0: the bodies, 1: all that the picture shows
+#include "pcommon.glsl"
+// Particles against meshes, once per tick: one ray along the motion, five around it and one towards last tick's contact
+// find the triangles that matter; the substeps then measure the exact gap to those triangles. A particle without a
+// contact looks far up instead: if it sees the back of closed scenery, it was knocked into the ground and is brought
+// out again. Two more rays deal with moving bodies: one along the relative motion finds the triangle that will arrive
+// here during this tick, the other brings a particle that got inside a body out on the side where it came in, so that
+// thin sheets are never passed.
+layout(local_size_x = 64) in;
+
+void main() {
+    uint i = gl_GlobalInvocationID.x;
+    if (i >= S.count) return;
+    PartG P = S.part.d[i];
+    PTriG best[PTRIS];
+    float key[PTRIS];
+    vec3 bn[PTRIS];
+    for (uint k = 0; k < PTRIS; k++) {
+        best[k].body = ~0u;
+        best[k].tri = 0;
+        key[k] = 1e9;
+        bn[k] = vec3(0);
+    }
+    S.start.d[i] = P.x;
+    if (P.invM > 0.0) {
+        PMatG m = S.mat.d[P.mat];
+        float sp = length(P.v), far = m.skin * 0.3 + 0.001 + (sp + float(G.cnt.d.maxSpeed) * 1e-3 + 9.81 * G.dt) * G.dt;
+        vec3 vd = sp > 0.02 ? P.v / sp : vec3(0, -1, 0), a, b, ld = vec3(0, 1, 0), side = vec3(0);
+        bool lost = true;
+        basis(vd, a, b);
+        uint within = ~0u, near = ~0u;
+        float nearS = 1e9;
+        PTriG L = S.tri.d[i * PTRIS];
+        if (L.body != ~0u && L.body < G.bodies) {
+            vec3 n;
+            float s;
+            side = rot(G.pose.d[L.body].q,
+                octUnpack(G.triNormal.d[G.shape.d[G.body.d[L.body].shape].triFirst + (L.tri & 0x3FFFFFFFu)]));
+            if (triGap(L, P.x, m.skin, n, s)) {
+                ld = s < -m.skin ? n : -n;
+                lost = false;
+            }
+        }
+        for (uint k = 0; k < 9; k++) {
+            vec3 d = k == 0 ? vd : k == 1 ? ld : k == 2 ? a : k == 3 ? -a : k == 4 ? b : k == 5 ? -b : -vd;
+            float len = k == 1 && lost ? 3.0 : (m.skin + far) * 1.6;
+            if (k > 6) {
+                uint z = k == 7 ? near : within;
+                if (z == ~0u) continue;
+                vec3 v = P.v - velV(z) - cross(velW(z), P.x - G.pose.d[z].x);
+                float l = length(v);
+                if (k == 7) {
+                    if (within != ~0u || l * G.dt < 0.5 * m.skin) continue;
+                    d = v / l;
+                    len = l * G.dt + 2.0 * m.skin;
+                } else {
+                    if (L.body == z)
+                        d = side;
+                    else if (l > 0.5)
+                        d = -v / l;
+                    else
+                        continue;
+                    len = 3.0;
+                }
+            }
+            rayQueryEXT rq;
+            rayQueryInitializeEXT(rq, scene[0], gl_RayFlagsOpaqueEXT, 0xFF, P.x, 0.0, d, len);
+            while (rayQueryProceedEXT(rq)) {}
+            if (rayQueryGetIntersectionTypeEXT(rq, true) == gl_RayQueryCommittedIntersectionNoneEXT) continue;
+            PTriG T;
+            T.body = uint(rayQueryGetIntersectionInstanceCustomIndexEXT(rq, true));
+            T.tri = uint(rayQueryGetIntersectionPrimitiveIndexEXT(rq, true));
+            BodyG B = G.body.d[T.body];
+            vec3 n = rot(G.pose.d[T.body].q, octUnpack(G.triNormal.d[G.shape.d[B.shape].triFirst + T.tri]));
+            bool inside = false;
+            if (dot(n, d) > 0.0) {
+                if ((B.flags & (F_STATIC | F_SOLID)) == F_STATIC) {
+                    T.tri |= 1u << 31;
+                    n = -n;
+                } else {
+                    inside = true;
+                    T.tri |= 1u << 30;
+                }
+            }
+            if (k == 8 && (!inside || T.body != within)) continue;
+            float s, q;
+            vec3 cn;
+            if (!triGap(T, P.x, m.skin, cn, s)) continue;
+            if (s > far || (k == 1 && lost && inside && (B.flags & F_STATIC) == 0 && s < -2.0 * far)) continue;
+            q = k == 8 ? -1e6 : inside ? -s - 1e3 : k == 7 ? s - 1e2 : s;
+            if ((B.flags & F_STATIC) == 0) {
+                if (inside)
+                    within = T.body;
+                else if (s < nearS) {
+                    nearS = s;
+                    near = T.body;
+                }
+            }
+            uint at = PTRIS;
+            for (uint z = 0; z < PTRIS; z++)
+                if (best[z].body == T.body && (inside || dot(bn[z], n) > 0.9)) {
+                    at = z;
+                    break;
+                }
+            if (at < PTRIS) {
+                if (q >= key[at]) continue;
+            } else {
+                at = 0;
+                for (uint z = 1; z < PTRIS; z++)
+                    if (key[z] > key[at]) at = z;
+                if (q >= key[at]) continue;
+            }
+            key[at] = q;
+            best[at] = T;
+            bn[at] = n;
+        }
+        // nearest first, empty slots last
+        for (uint y = 0; y < PTRIS; y++)
+            for (uint z = y + 1; z < PTRIS; z++)
+                if (key[z] < key[y]) {
+                    float q = key[y];
+                    key[y] = key[z];
+                    key[z] = q;
+                    PTriG t = best[y];
+                    best[y] = best[z];
+                    best[z] = t;
+                }
+    }
+    for (uint k = 0; k < PTRIS; k++) S.tri.d[i * PTRIS + k] = best[k];
+}

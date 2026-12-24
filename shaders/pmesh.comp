@@ -1,0 +1,36 @@
+#version 460
+#extension GL_GOOGLE_include_directive : require
+#include "common.glsl"
+#include "pcommon.glsl"
+// Bend the visible cloth and jelly meshes with their particles. p0: 0 vertices, 1 triangle normals, 2 vertex normals.
+layout(local_size_x = 64) in;
+
+void main() {
+    uint i = gl_GlobalInvocationID.x, V0 = S.softVertFirst, T0 = S.softTriFirst;
+    if (pc.p0 == 0) {
+        if (i >= S.softVerts) return;
+        SkinG K = S.skin.d[i];
+        vec3 x = vec3(0);
+        if (K.w[0] < 0.0)
+            x = S.part.d[K.id[0]].x;
+        else {
+            vec3 o = S.skinRest.d[i];
+            for (uint k = 0; k < 8; k++)
+                if (K.w[k] > 0.0) {
+                    PRegG R = S.reg.d[K.id[k]];
+                    x += (rot(R.q, o - R.c0) + R.c) * K.w[k];
+                }
+        }
+        G.vert.d[V0 + i] = x;
+    } else if (pc.p0 == 1) {
+        if (i >= S.softTris) return;
+        vec3 a = G.vert.d[V0 + G.index.d[(T0 + i) * 3]],
+             n = cross(G.vert.d[V0 + G.index.d[(T0 + i) * 3 + 1]] - a, G.vert.d[V0 + G.index.d[(T0 + i) * 3 + 2]] - a);
+        G.triNormal.d[T0 + i] = octPack(dot(n, n) > 0.0 ? normalize(n) : vec3(0, 1, 0));
+    } else {
+        if (i >= S.softVerts) return;
+        vec3 n = vec3(0);
+        for (uint k = S.vtStart.d[i]; k < S.vtStart.d[i + 1]; k++) n += octUnpack(G.triNormal.d[T0 + S.vtList.d[k]]);
+        G.vattr.d[V0 + i].x = octPack(dot(n, n) > 0.0 ? normalize(n) : vec3(0, 1, 0));
+    }
+}

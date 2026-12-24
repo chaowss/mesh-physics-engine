@@ -1,0 +1,87 @@
+#version 460
+#extension GL_GOOGLE_include_directive : require
+#include "common.glsl"
+// Stage 3. All patches of one colour. p0 = colour, p1 = mode: 1 soft contact, 2 relax, 3 restitution.
+layout(local_size_x = 64) in;
+
+void main() {
+    uint k0 = gl_GlobalInvocationID.x, c = pc.p0, mode = pc.p1;
+    if (k0 >= G.cnt.d.colorCount[c]) return;
+    uint i = G.colorList.d[c * G.maxPatches + k0];
+    PatchG P = G.patchNew.d[i];
+    vec2 m = unpackHalf2x16(P.matl);
+    if (mode == 3 && (m.y <= 0.0 || P.vn0 > -0.5)) return;
+    uint n = P.info & 15u;
+    SolveG A = G.sb.d[P.a], B = G.sb.d[P.b];
+    bool dynB = B.invM > 0.0, dynA = A.invM > 0.0;
+    float nA = dynA ? float((G.nCol.d[P.a * (COLORS / 2) + c / 2] >> (16u * (c & 1u))) & 0xFFFFu) : 1.0,
+          nB = dynB ? float((G.nCol.d[P.b * (COLORS / 2) + c / 2] >> (16u * (c & 1u))) & 0xFFFFu) : 1.0;
+    mat3 IA = symMat(A.iiD, A.iiO) * nA, IB = symMat(B.iiD, B.iiO) * nB;
+    float ia = A.invM * nA, ib = B.invM * nB;
+    const float S = float(1.0 / VEL_SCALE);
+    vec3 va = vec3(A.v) * S, wa = vec3(A.w) * S, vb = vec3(B.v) * S, wb = vec3(B.w) * S;
+    // What closed in fast is pushed out fast. An overlap found between things at rest, a thin part that slipped between
+    // two rays, is eased out.
+    float lim = min(G.pushMax, (dynA && dynB ? 1.0 : 4.0) * G.pushRest - min(P.vn0, 0.0));
+    vec3 t1, t2, N = P.n, L = vec3(0), La = vec3(0), Lb = vec3(0);
+    basis(N, t1, t2);
+    if (mode != 3) [[unroll]]
+        for (uint k = 0; k < 4; k++)
+            if (k < n) {
+                vec3 ra = P.p[k].rA, rb = ra + P.ab, l = P.imp[k], dv = va + cross(wa, ra) - vb - cross(wb, rb);
+                vec3 a1 = cross(ra, t1), a2 = cross(ra, t2), b1 = cross(rb, t1), b2 = cross(rb, t2);
+                vec3 Ia1 = IA * a1, Ia2 = IA * a2, Ib1 = IB * b1, Ib2 = IB * b2;
+                vec2 f = l.yz - vec2(dot(dv, t1) / (ia + ib + dot(a1, Ia1) + dot(b1, Ib1)),
+                                    dot(dv, t2) / (ia + ib + dot(a2, Ia2) + dot(b2, Ib2)));
+                float mx = m.x * l.x, len = length(f);
+                if (len > mx) f *= mx / max(len, 1e-20);
+                vec2 d = f - l.yz;
+                P.imp[k].yz = f;
+                vec3 J = t1 * d.x + t2 * d.y;
+                va += J * ia;
+                vb -= J * ib;
+                wa += Ia1 * d.x + Ia2 * d.y;
+                wb -= Ib1 * d.x + Ib2 * d.y;
+                L += J;
+                La += cross(ra, J);
+                Lb += cross(rb, J);
+            }
+    [[unroll]] for (uint k = 0; k < 4; k++)
+        if (k < n) {
+            vec3 ra = P.p[k].rA, rb = ra + P.ab, an = cross(ra, N), bn = cross(rb, N), Ian = IA * an, Ibn = IB * bn;
+            float l = P.imp[k].x, vn = dot(va + cross(wa, ra) - vb - cross(wb, rb), N),
+                  K = 1.0 / (ia + ib + dot(an, Ian) + dot(bn, Ibn)), nl;
+            if (mode == 3) {
+                if (l <= 0.0) continue;
+                nl = max(l - K * (vn + m.y * P.vn0), 0.0);
+            } else {
+                float s = P.p[k].sep + dot(A.dx - B.dx + cross(A.dth, ra) - cross(B.dth, rb), N), bias = 0.0, ms = 1.0,
+                      is = 0.0;
+                if (s > 0.0)
+                    bias = s / G.h;
+                else if (mode == 1) {  // a soft spring that sinks a few millimetres; under more than 25 times the
+                                       // weight it moves, it gets stiffer instead
+                    float o = G.omega * sqrt(clamp(l / (K * 240.0 * G.h), 1.0, G.stiffMax)),
+                          a1 = 2.0 * G.zeta + G.h * o, a2 = G.h * o * a1;
+                    is = 1.0 / (1.0 + a2);
+                    ms = a2 * is;
+                    bias = max(o / a1 * s, -lim);
+                }
+                nl = max(l - K * ms * (vn + bias) - is * l, 0.0);
+            }
+            float d = nl - l;
+            P.imp[k].x = nl;
+            vec3 J = N * d;
+            va += J * ia;
+            vb -= J * ib;
+            wa += Ian * d;
+            wb -= Ibn * d;
+            L += J;
+            La += an * d;
+            Lb += bn * d;
+        }
+    [[unroll]] for (uint k = 0; k < 4; k++)
+        if (k < n) G.patchNew.d[i].imp[k] = P.imp[k];
+    if (dynA) addVel(P.a, L * A.invM, symMat(A.iiD, A.iiO) * La);
+    if (dynB) addVel(P.b, -L * B.invM, symMat(B.iiD, B.iiO) * -Lb);
+}

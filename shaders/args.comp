@@ -1,0 +1,20 @@
+#version 460
+#extension GL_GOOGLE_include_directive : require
+#include "common.glsl"
+// Turns counters into indirect dispatch sizes.
+layout(local_size_x = 1) in;
+
+void main() {
+    CountersRef c = G.cnt;
+    if (pc.p0 == 0) {
+        uint j = min(c.d.jobs, G.maxJobs);
+        c.d.jobs = j;
+        c.d.dTrace = uvec3(min(j, DISPATCH_W), (j + DISPATCH_W - 1) / DISPATCH_W, 1);
+        c.d.dReduce = uvec3((c.d.units + 31) / 32, 1, 1);
+        c.d.dKept = uvec3((c.d.kept + 63) / 64, 1, 1);
+    } else if (pc.p0 == 1) {
+        c.d.patches = min(c.d.patches, patchRoom());
+        c.d.dPatch = uvec3((c.d.patches + 63) / 64, 1, 1);
+    } else
+        for (uint k = 0; k < COLORS; k++) c.d.dColor[k] = uvec3((min(c.d.colorCount[k], G.maxPatches) + 63) / 64, 1, 1);
+}

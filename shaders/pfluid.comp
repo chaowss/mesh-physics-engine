@@ -1,0 +1,41 @@
+#version 460
+#extension GL_GOOGLE_include_directive : require
+#include "common.glsl"
+#include "pcommon.glsl"
+// Liquids, first half of an iteration: how far each particle is from its rest density, as a pressure like multiplier.
+// p0: read s0 (0) or s1 (1). The contact pass applies the multipliers.
+layout(local_size_x = 64) in;
+
+void main() {
+    uint k = gl_GlobalInvocationID.x;
+    if (k >= S.count) return;
+    PSortRef src = pc.p0 == 0 ? S.s0 : S.s1;
+    PSortG A = src.d[k];
+    PMatG m = S.mat.d[A.id >> 24];
+    if ((m.flags & PF_LIQUID) == 0) return;
+    float H = LIQ_H * m.r, kg = 9.145 / (H * m.rest), sum = 1.0, sq = 0.0;
+    vec3 g = vec3(0);
+    ivec3 c = cellXyz(A.p);
+    uint xm = uint(c.x) & (S.dim.x - 1u);
+    bool row = xm > 0 && xm < S.dim.x - 1u;
+    uint rows = row ? 9 : 27;
+    for (uint q = 0; q < rows; q++) {
+        ivec3 o = row ? ivec3(-1, int(q / 3) - 1, int(q % 3) - 1)
+                      : ivec3(int(q % 3) - 1, int((q / 3) % 3) - 1, int(q / 9) - 1);
+        uint id = cellId(c + o), b = S.cellStart.d[id], e = S.cellStart.d[id + (row ? 3 : 1)];
+        for (uint j = b; j < e; j++) {
+            if (j == k) continue;
+            PSortG B = src.d[j];
+            vec3 d = A.p - B.p;
+            float l2 = dot(d, d) / (H * H);
+            if (l2 >= 1.0 || l2 < 1e-12 || (B.id >> 24) != (A.id >> 24)) continue;
+            float l = sqrt(l2), w = 1.0 - l2, s = kg * (1.0 - l) * (1.0 - l);
+            sum += w * w * w;
+            g += d * (s / (l * H));
+            sq += s * s;
+        }
+    }
+    float C = sum / m.rest - 1.0;
+    if (C < 0.0) C = max(C, -0.5) * m.cohesion;
+    S.lam.d[k] = -C / (dot(g, g) + sq + 0.1 * kg * kg);
+}

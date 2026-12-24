@@ -1,0 +1,36 @@
+#version 460
+#extension GL_GOOGLE_include_directive : require
+#include "common.glsl"
+#extension GL_EXT_ray_query : require
+layout(set = 0, binding = 0) uniform accelerationStructureEXT scene[2];  // 0: the bodies, 1: all that the picture shows
+// One ray under the mouse cursor: which body, where on it (local), how far.
+layout(local_size_x = 1) in;
+
+struct PickG {
+    vec3 o;
+    float pad0;
+    vec3 d;
+    float pad1;
+    uint body;
+    float t;
+    vec3 local;
+    uint pad2;
+};
+
+layout(buffer_reference, scalar, buffer_reference_align = 16) buffer PickRef { PickG d; };
+
+void main() {
+    PickRef P = PickRef(pc.ext);
+    P.d.body = ~0u;
+    P.d.t = 1e9;
+    if (G.bodies == 0) return;
+    rayQueryEXT rq;
+    rayQueryInitializeEXT(rq, scene[0], gl_RayFlagsOpaqueEXT, 0xFF, P.d.o, 0.0, P.d.d, 1e4);
+    while (rayQueryProceedEXT(rq)) {}
+    if (rayQueryGetIntersectionTypeEXT(rq, true) == gl_RayQueryCommittedIntersectionNoneEXT) return;
+    uint b = uint(rayQueryGetIntersectionInstanceCustomIndexEXT(rq, true));
+    float t = rayQueryGetIntersectionTEXT(rq, true);
+    P.d.t = t;
+    P.d.local = rotInv(G.pose.d[b].q, P.d.o + P.d.d * t - G.pose.d[b].x);
+    if ((G.body.d[b].flags & F_STATIC) == 0) P.d.body = b;
+}

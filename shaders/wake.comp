@@ -1,0 +1,20 @@
+#version 460
+#extension GL_GOOGLE_include_directive : require
+#include "common.glsl"
+// Between the rays and the contacts: sleepers that were called get their mass back, in time for this tick's solver.
+// The number of the call, less one, goes on as an alarm to those they touch at the next tick.
+layout(local_size_x = 64) in;
+
+void main() {
+    uint i = gl_GlobalInvocationID.x;
+    if (i >= G.bodies) return;
+    uint n = G.sb.d[i].mask;
+    G.sb.d[i].mask = 0;
+    BodyG b = G.body.d[i];
+    if (n == 0 || G.sb.d[i].invM != 0.0 || (b.flags & (F_ACTIVE | F_STATIC)) != F_ACTIVE) return;
+    G.pose.d[i].still = 0.0;
+    G.sb.d[i].invM = b.invM;
+    setInertia(i, G.pose.d[i].q, b.invI);
+    G.sb.d[i].alarm = G.tick * 8u + n - 1u;
+    atomicAdd(G.cnt.d.awake, 1);
+}

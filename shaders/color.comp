@@ -1,0 +1,37 @@
+#version 460
+#extension GL_GOOGLE_include_directive : require
+#include "common.glsl"
+// Give new patches a colour none of their two bodies uses yet (a few tries, then accept a clash) and list the
+// patches per colour. Clashes are counted per body and colour; the solver splits the mass by that count.
+layout(local_size_x = 64) in;
+
+void main() {
+    uint i = gl_GlobalInvocationID.x;
+    if (i >= G.cnt.d.patches) return;
+    uint info = G.patchNew.d[i].info, a = G.patchNew.d[i].a, b = G.patchNew.d[i].b, c = (info >> 4) & 255u,
+         nc = G.solverColors;
+    bool fixedB = ((info >> 12) & 1u) != 0, fixedA = ((info >> 13) & 1u) != 0;
+    if (fixedA && fixedB) return;  // two sleepers
+    if (c == 255) {
+        uint all = nc == 32 ? ~0u : (1u << nc) - 1u, seed = hash(i * 31u + G.tick * 7919u);
+        c = seed % nc;
+        for (uint t = 0; t < 4; t++) {
+            uint fr = ~((fixedA ? 0u : G.sb.d[a].mask) | (fixedB ? 0u : G.sb.d[b].mask)) & all;
+            if (fr == 0) break;
+            uint skip = hash(seed + t) % min(uint(bitCount(fr)), 1u + t);
+            for (uint k = 0; k < skip; k++) fr &= fr - 1u;
+            uint k = uint(findLSB(fr)), bit = 1u << k;
+            if (!fixedA && (atomicOr(G.sb.d[a].mask, bit) & bit) != 0) continue;
+            if (fixedB || (atomicOr(G.sb.d[b].mask, bit) & bit) == 0) {
+                c = k;
+                break;
+            }
+        }
+        G.patchNew.d[i].info = (info & ~(255u << 4)) | c << 4;
+    }
+    uint sh = 16u * (c & 1u), o = 0;
+    if (!fixedA) o = (atomicAdd(G.nCol.d[a * (COLORS / 2) + c / 2], 1u << sh) >> sh) & 0xFFFFu;
+    if (!fixedB) o += (atomicAdd(G.nCol.d[b * (COLORS / 2) + c / 2], 1u << sh) >> sh) & 0xFFFFu;
+    if (o > 0) atomicAdd(G.cnt.d.conflicts, 1);
+    G.colorList.d[c * G.maxPatches + atomicAdd(G.cnt.d.colorCount[c], 1)] = i;
+}

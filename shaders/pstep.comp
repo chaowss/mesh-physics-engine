@@ -1,0 +1,52 @@
+#version 460
+#extension GL_GOOGLE_include_directive : require
+#include "common.glsl"
+#include "pcommon.glsl"
+// p0 = 0: predict positions and count how many particles touch each body. p0 = 1: turn the corrected positions into
+// velocities.
+layout(local_size_x = 128) in;
+
+void main() {
+    uint i = gl_GlobalInvocationID.x;
+    if (i >= S.count) return;
+    PartG P = S.part.d[i];
+    if (P.invM == 0.0) {
+        S.part.d[i].p = P.x;
+        return;
+    }
+    PMatG m = S.mat.d[P.mat];
+    if (pc.p0 == 0) {
+        vec3 p = freeStep(P.x, P.v, m);
+        S.part.d[i].p = p;
+        for (uint z = 0; z < PTRIS; z++) {
+            PTriG T = S.tri.d[i * PTRIS + z];
+            if (T.body == ~0u) break;
+            vec3 n;
+            float s;
+            if (G.sb.d[T.body].invM > 0.0 && triGap(T, p, m.skin, n, s) && s < 0.15 * m.skin)
+                atomicAdd(S.bodyCnt.d[T.body], 1);
+        }
+        return;
+    }
+    vec3 d = P.p - P.x;
+    if (!(dot(d, d) < 1.0) || ((m.flags & PF_REST) != 0 && dot(d, d) < 1e-6 * m.r * m.r)) {
+        S.part.d[i].v = vec3(0);
+        S.part.d[i].p = P.x;
+        return;
+    }
+    vec3 v = d / S.h, x = P.p;
+    if (x.y < S.killY) {  // out of the world: back to the tap, or gone
+        uint sd = hash(i + G.tick * 977u);
+        if (S.emitR > 0.0) {
+            vec3 a, b;
+            basis(normalize(S.emitVel), a, b);
+            float r = S.emitR * sqrt(rnd(sd)), f = 6.2831853 * rnd(sd);
+            v = S.emitVel;
+            x = S.emitPos + a * (r * cos(f)) + b * (r * sin(f)) - v * (S.h * 4.0 * rnd(sd));
+        } else
+            S.part.d[i].invM = 0.0;
+    }
+    S.part.d[i].v = v;
+    S.part.d[i].x = x;
+    S.part.d[i].p = x;
+}

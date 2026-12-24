@@ -1,0 +1,42 @@
+#version 460
+#extension GL_GOOGLE_include_directive : require
+#include "common.glsl"
+#include "rcommon.glsl"
+// Edge-stopping wavelet blur of the light only (albedo is multiplied back later). p0 = step, p1 = pass index.
+layout(local_size_x = 8, local_size_y = 8) in;
+
+void main() {
+    ivec2 px = ivec2(gl_GlobalInvocationID.xy), sz = ivec2(V.w, V.h);
+    if (any(greaterThanEqual(px, sz))) return;
+    uint i = px.y * V.w + px.x;
+    UvecRef src = (pc.p1 & 1u) == 0 ? V.ping : V.pong, dst = (pc.p1 & 1u) == 0 ? V.pong : V.ping;
+    GbufG g = V.gbuf.d[i];
+    vec4 c = unpack4(src.d[i]);
+    if (g.id == SKY_ID) {
+        dst.d[i] = src.d[i];
+        return;
+    }
+    vec3 n = octUnpack(g.n), p = camRay(V.cam, (vec2(px) + 0.5) / vec2(sz)) * g.t;
+    float l = lum(c.rgb), ps = g.t * V.cam.tanY * 2.0 / float(V.h) * float(pc.p0), sig = 3.0 * c.a + 0.01;
+    vec4 sum = c * vec4(1, 1, 1, 1);
+    float w = 1.0;
+    for (int y = -1; y <= 1; y++)
+        for (int x = -1; x <= 1; x++) {
+            if (x == 0 && y == 0) continue;
+            ivec2 q = px + ivec2(x, y) * int(pc.p0);
+            if (any(lessThan(q, ivec2(0))) || any(greaterThanEqual(q, sz))) continue;
+            uint j = q.y * V.w + q.x;
+            GbufG o = V.gbuf.d[j];
+            if (o.id == SKY_ID) continue;
+            vec4 v = unpack4(src.d[j]);
+            vec3 r = camRay(V.cam, (vec2(q) + 0.5) / vec2(sz)) * o.t;
+            float k = (x == 0 ? 1.0 : 0.6) * (y == 0 ? 1.0 : 0.6);
+            k *= exp(-abs(dot(n, r - p)) / (ps * 0.7 + 1e-4)) * pow(max(0.0, dot(n, octUnpack(o.n))), 32.0) *
+                 exp(-abs(lum(v.rgb) - l) / sig);
+            sum += v * k;
+            w += k;
+        }
+    sum /= w;
+    sum.a *= 0.75;
+    dst.d[i] = pack4(sum);
+}
